@@ -1,0 +1,69 @@
+// The event contract shared across all services. Every message on the bus
+// is an Event<T> — a typed envelope with an id (for idempotency), the event
+// name (used as the RabbitMQ routing key), the originating order it belongs
+// to, and a trace context (for distributed tracing across services).
+
+export const EXCHANGE = "orders.events";
+
+// Every event type that flows through the system, as routing keys.
+export type EventName =
+  | "order.created"
+  | "stock.reserved"
+  | "stock.failed"
+  | "payment.completed"
+  | "payment.failed"
+  | "shipping.dispatched"
+  | "shipping.failed"
+  | "order.completed"
+  | "order.failed"
+  // Compensating (rollback) events, emitted by the saga on failure:
+  | "inventory.release"
+  | "payment.refund";
+
+export interface OrderLine {
+  sku: string;
+  quantity: number;
+  unitPriceCents: number;
+}
+
+// Per-order fault injection, threaded through the forward events so a single
+// running system can demonstrate any saga path on demand (rather than
+// restarting services with global fail flags). Purely a demo/test affordance.
+export interface Faults {
+  payment?: boolean;
+  shipping?: boolean;
+}
+
+export interface EventPayloads {
+  "order.created": { items: OrderLine[]; customerEmail: string; totalCents: number; faults?: Faults };
+  // amountCents rides along so the payment service can charge the right
+  // total without querying another service's database; faults are forwarded
+  // so downstream services can honor per-order fault injection.
+  "stock.reserved": { reservationId: string; amountCents: number; faults?: Faults };
+  "stock.failed": { reason: string };
+  "payment.completed": { paymentId: string; amountCents: number; faults?: Faults };
+  "payment.failed": { reason: string };
+  "shipping.dispatched": { shipmentId: string; trackingNumber: string };
+  "shipping.failed": { reason: string };
+  "order.completed": Record<string, never>;
+  "order.failed": { reason: string; failedStep: string };
+  "inventory.release": { reason: string };
+  "payment.refund": { reason: string };
+}
+
+// W3C-style trace context carried on every event so a whole order's journey
+// across services stitches into one distributed trace.
+export interface TraceContext {
+  traceId: string;
+  spanId: string;
+  traceFlags: number;
+}
+
+export interface Event<K extends EventName = EventName> {
+  id: string; // unique per event — the idempotency key for consumers
+  name: K;
+  orderId: string;
+  occurredAt: string;
+  payload: EventPayloads[K];
+  trace?: TraceContext;
+}

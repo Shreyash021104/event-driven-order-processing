@@ -1,0 +1,9 @@
+{
+  "name": "@svc/shipping",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@shared/core": "1.0.0"
+  }
+}

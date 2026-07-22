@@ -1,0 +1,28 @@
+{
+  "name": "event-driven-orders",
+  "private": true,
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "services/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p services/order/tsconfig.json && tsc --noEmit -p services/inventory/tsconfig.json && tsc --noEmit -p services/payment/tsconfig.json && tsc --noEmit -p services/shipping/tsconfig.json && tsc --noEmit -p services/notification/tsconfig.json",
+    "migrate": "tsx scripts/migrate.ts",
+    "start:order": "tsx services/order/src/index.ts",
+    "start:inventory": "tsx services/inventory/src/index.ts",
+    "start:payment": "tsx services/payment/src/index.ts",
+    "start:shipping": "tsx services/shipping/src/index.ts",
+    "start:notification": "tsx services/notification/src/index.ts",
+    "dev": "tsx scripts/run-all.ts",
+    "demo": "tsx scripts/demo.ts",
+    "test:saga": "tsx scripts/saga-test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

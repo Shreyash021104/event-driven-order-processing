@@ -1,0 +1,93 @@
+# The whole system, one command: `docker compose up --build`
+#
+# Brings up RabbitMQ, Postgres (with all five per-service databases created),
+# Jaeger (for the distributed traces), and the five services wired together.
+# Then place an order against http://localhost:4000 and watch it flow — and
+# open Jaeger at http://localhost:16686 to see one order's trace span across
+# every service.
+
+x-service-base: &service-base
+  build: .
+  restart: on-failure
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+  environment: &service-env
+    RABBIT_URL: amqp://rabbitmq:5672
+    OTLP_ENDPOINT: http://jaeger:4318
+
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672" # management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 15
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/init-databases.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    ports:
+      - "16686:16686" # Jaeger UI
+      - "4318:4318" # OTLP HTTP receiver
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+
+  order:
+    <<: *service-base
+    command: ["npx", "tsx", "services/order/src/index.ts"]
+    ports:
+      - "4000:4000"
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/orders_svc
+      PORT: "4000"
+
+  inventory:
+    <<: *service-base
+    command: ["npx", "tsx", "services/inventory/src/index.ts"]
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory_svc
+
+  payment:
+    <<: *service-base
+    command: ["npx", "tsx", "services/payment/src/index.ts"]
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/payment_svc
+
+  shipping:
+    <<: *service-base
+    command: ["npx", "tsx", "services/shipping/src/index.ts"]
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/shipping_svc
+
+  notification:
+    <<: *service-base
+    command: ["npx", "tsx", "services/notification/src/index.ts"]
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/notification_svc

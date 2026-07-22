@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    services:
+      rabbitmq:
+        image: rabbitmq:3-management
+        ports: ["5672:5672"]
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      RABBIT_URL: amqp://localhost:5672
+      # Each service's database, on the CI Postgres. migrate creates them.
+      ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      DB_ORDERS_SVC: postgres://postgres:postgres@localhost:5432/orders_svc
+      DB_INVENTORY_SVC: postgres://postgres:postgres@localhost:5432/inventory_svc
+      DB_PAYMENT_SVC: postgres://postgres:postgres@localhost:5432/payment_svc
+      DB_SHIPPING_SVC: postgres://postgres:postgres@localhost:5432/shipping_svc
+      DB_NOTIFICATION_SVC: postgres://postgres:postgres@localhost:5432/notification_svc
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck all services
+        run: npm run typecheck
+
+      - name: Create per-service databases
+        run: npm run migrate
+
+      - name: Start all five services
+        run: npm run dev > services.log 2>&1 &
+
+      - name: Wait for the order service
+        run: |
+          for i in $(seq 1 40); do
+            curl -sf http://localhost:4000/health && break
+            sleep 2
+          done
+
+      - name: Run the saga + idempotency integration test
+        run: npm run test:saga
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: cat services.log || true
