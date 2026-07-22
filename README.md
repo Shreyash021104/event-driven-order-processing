@@ -7,6 +7,12 @@ direct calls. When a step fails, the system automatically *undoes* the steps tha
 already succeeded (the saga pattern), leaving no money charged for an order that never
 shipped and no stock reserved for an order that failed.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="Orders flowing through the saga: one completes, one fails at payment and releases stock, one fails at shipping and refunds payment plus releases stock" width="100%" />
+  <br>
+  <em>Each order's saga journey — including automatic compensation (rollback) when a step fails. (<a href="docs/demo.mp4">full-quality video</a>)</em>
+</p>
+
 ## The problem this is built around
 
 Synchronous REST is easy: call inventory, call payment, call shipping, return. But that
