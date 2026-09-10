@@ -18,7 +18,8 @@
     "start:notification": "tsx services/notification/src/index.ts",
     "dev": "tsx scripts/run-all.ts",
     "demo": "tsx scripts/demo.ts",
-    "test:saga": "tsx scripts/saga-test.ts"
+    "test:saga": "tsx scripts/saga-test.ts",
+    "test:outbox": "node --import tsx --test shared/test/outbox.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
