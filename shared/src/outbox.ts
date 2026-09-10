@@ -48,24 +48,45 @@ export function startOutboxRelay(pool: pg.Pool, intervalMs = 250): () => void {
 
   async function tick(): Promise<void> {
     if (stopped) return;
+    // FOR UPDATE SKIP LOCKED only excludes other transactions from the
+    // locked rows for as long as ITS OWN transaction is open. pool.query()
+    // runs each statement as its own implicit transaction, so the earlier
+    // version's SELECT released its lock the instant the SELECT returned --
+    // before this tick had published anything, let alone marked rows sent.
+    // A second replica's tick, running concurrently, saw those "locked" rows
+    // as free and selected the very same batch. With N service replicas
+    // every outbox event was published N times.
+    //
+    // Checking out one client and holding BEGIN...COMMIT around the whole
+    // select-publish-update sequence keeps the lock held for as long as the
+    // comment always claimed it was: until this tick finishes with these
+    // rows, one way or another.
+    const client = await pool.connect();
     try {
-      await connect();
-      // SKIP LOCKED so multiple relay instances (or a restarted one) don't
-      // grab the same rows; sent rows are marked, not deleted, for auditing.
-      const { rows } = await pool.query<{ id: string; event: Event }>(
+      await client.query("BEGIN");
+      const { rows } = await client.query<{ id: string; event: Event }>(
         `SELECT id, event FROM outbox
          WHERE sent_at IS NULL
          ORDER BY id
          FOR UPDATE SKIP LOCKED
          LIMIT 50`
       );
-      for (const row of rows) {
-        publishEvent(row.event);
-        await pool.query("UPDATE outbox SET sent_at = now() WHERE id = $1", [row.id]);
+      if (rows.length > 0) {
+        await connect();
+        for (const row of rows) {
+          publishEvent(row.event);
+        }
+        await client.query(
+          "UPDATE outbox SET sent_at = now() WHERE id = ANY($1)",
+          [rows.map((r) => r.id)]
+        );
       }
+      await client.query("COMMIT");
     } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
       console.error("[outbox relay] error:", err);
     } finally {
+      client.release();
       if (!stopped) setTimeout(tick, intervalMs);
     }
   }
