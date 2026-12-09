@@ -1,7 +1,7 @@
 # One image for all five services (a monorepo) — each container runs a
 # different service via its start command in docker-compose. git isn't
 # needed at runtime; tsx runs the TypeScript directly.
-FROM node:22-slim
+FROM node:26-slim
 WORKDIR /app
 
 # Copy manifests first for layer caching, then install the whole workspace.
