@@ -5,7 +5,9 @@ steps across five independent services — reserve inventory, charge payment, di
 shipping, notify the customer — coordinated entirely through a message broker, not
 direct calls. When a step fails, the system automatically *undoes* the steps that
 already succeeded (the saga pattern), leaving no money charged for an order that never
-shipped and no stock reserved for an order that failed.
+shipped and no stock reserved for an order that failed. If a service **hangs** instead
+of failing, a per-step deadline fails the order and compensates it, and a customer can
+**cancel** an order at any point before it completes.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Orders flowing through the saga: one completes, one fails at payment and releases stock, one fails at shipping and refunds payment plus releases stock" width="100%" />
@@ -33,11 +35,15 @@ solve correctly:
    *and* publish an event. Doing those as two separate steps isn't atomic — a crash
    between them leaves state and events inconsistent. The fix is the **transactional
    outbox**.
-4. **Observability.** With logic smeared across five services and a bus, "what happened
+4. **Hung participants.** A service that crashes mid-handler or wedges sends no
+   failure event at all, so nothing would ever compensate. Sagas need **step
+   deadlines**, and every compensation must be safe to run when its forward step
+   never happened, because on a timeout you cannot know how far the order got.
+5. **Observability.** With logic smeared across five services and a bus, "what happened
    to order X?" is hard to answer. **Distributed tracing** stitches one order's journey
    across every service into a single trace.
 
-All four are implemented here, each with a comment in the code explaining the why.
+All five are implemented here, each with a comment in the code explaining the why.
 
 ## Architecture
 
@@ -84,6 +90,8 @@ The saga only undoes what actually happened, in reverse:
 | `stock.failed` | none | none → order failed |
 | `payment.failed` | stock reserved | release stock → order failed |
 | `shipping.failed` | stock reserved + payment captured | refund payment **and** release stock → order failed |
+| step deadline passed | unknown (a hung service may still act) | cancel shipping, refund payment, release stock → order failed |
+| customer cancels | unknown (whatever ran so far) | cancel shipping, refund payment, release stock → order cancelled |
 
 ## Tech stack
 
@@ -147,22 +155,99 @@ dead-letters the message to a `.dead` queue for inspection. So transient failure
 recover automatically, and a genuinely-broken message gets quarantined instead of
 wedging the consumer.
 
+### 5. Deadlines, cancellation and late answers: when "unknown" is the honest state
+
+A failing service says so (`payment.failed`). A *hung* one says nothing: it crashed
+after taking the message, its message dead-lettered after five retries, or a
+downstream API never answered. Before this existed, such an order sat in `pending` or
+`paid` forever with stock and money held. (Easy to reproduce: an order with
+`"quantity": 1.5` used to make the inventory consumer throw until the event
+dead-lettered, leaving the order pending for good.)
+
+How it works now (`services/order/src/watchdog.ts`, `saga.ts`, `state.ts`):
+
+1. Every order carries a `deadline_at`, set when it is placed and pushed forward each
+   time a step answers (`SAGA_STEP_TIMEOUT_MS`, default 30s per step).
+2. A watchdog loop in the order service picks up non-terminal orders past their
+   deadline with `FOR UPDATE SKIP LOCKED` (so several replicas never double-abort one
+   order), marks them `failed` with the step that timed out, and enqueues the
+   compensations through the outbox in the same transaction.
+3. `POST /orders/:id/cancel` uses the exact same abort path, ending in `cancelled`.
+4. Because the saga cannot know what a hung service already did, it sends **every**
+   compensation (cancel shipping, refund, release stock). Each participant makes its
+   compensation idempotent and, when there was nothing to undo, writes a
+   **tombstone** row. If the original forward request arrives later, the tombstone
+   makes the service refuse it (`stock.failed` / `payment.failed` /
+   `shipping.failed` with reason `order cancelled`) instead of reserving stock or
+   charging a card for a dead order. Temporal's saga guidance states the same rule:
+   compensations "must be idempotent and able to handle cases where the forward
+   Activity never executed."
+5. Terminal states are final. A `payment.completed` that shows up after the deadline
+   is written to the saga log as `late payment ignored` and does not resurrect the
+   order; the refund already sent covers it.
+
+The integration test drives all of this against the real system: a hung payment
+service, a late payment after the timeout, a cancel after payment, and a cancel that
+overtakes `order.created` (the late reservation is refused, stock untouched).
+
+## API
+
+| Method and path | What it does |
+|---|---|
+| `POST /orders` | Place an order. Body: `customerEmail`, `items[]` of `{sku, quantity, unitPriceCents}`, optional `faults`. Returns `201` with `id`, `totalCents`, `deadlineAt`; `400` with a `details` list naming every invalid field. |
+| `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at` and the full saga log. |
+| `GET /orders?status=failed` | Latest 50 orders, optionally filtered by `pending`, `stock_reserved`, `paid`, `completed`, `failed` or `cancelled`. |
+| `POST /orders/:id/cancel` | Cancel an in-flight order (optional `reason`). `202` with `previousStatus`; `409` if it already completed, failed or was cancelled; `404` if unknown. |
+
+Validation is strict on purpose: quantities must be whole numbers from 1 to 10,000,
+prices whole cents from 0, SKUs unique per order. Before this, a negative quantity
+*added* stock (the inventory `UPDATE` subtracts the quantity) and the order completed.
+
+Fault injection for demos (`faults` on `POST /orders`): `{"payment": true}` and
+`{"shipping": true}` make that step fail; `{"stall": "inventory" | "payment" |
+"shipping"}` makes that service hang, so you can watch the deadline rescue the order.
+
 ## Verifying it yourself
 
 The saga test drives the whole running system and asserts all four behaviors — no
 mocks, real RabbitMQ, real per-service databases:
 
 ```bash
-npm run dev        # start all five services (needs RabbitMQ + the databases)
-npm run test:saga  # in another terminal
+npm run test:unit  # validation + saga state machine, no infrastructure needed
+SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all five services, 4s step deadline
+npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
 ```
 
-It checks: (1) happy path reaches `completed`; (2) payment failure releases reserved
-stock; (3) shipping failure refunds payment **and** releases stock; (4) a duplicated
-event decrements stock exactly once. There's also a narrated walkthrough:
+It runs 36 checks across 11 scenarios: (1) happy path reaches `completed`; (2) payment
+failure releases reserved stock; (3) shipping failure refunds payment **and** releases
+stock; (4) a duplicated event decrements stock exactly once; (5) a hung payment
+service times out and compensates; (6) a payment arriving after the timeout is
+ignored and never shipped; (7) cancelling a paid order refunds and releases; (8) a
+cancel that overtakes `order.created` leaves a tombstone so the late reservation is
+refused; (9) cancelling a finished order is a `409`; (10) invalid orders get a `400`
+and never touch stock; (11) a multi-line order with one unavailable line doesn't leak
+the other lines' stock. There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey
+```
+
+The last two orders of the demo, from a real run with `SAGA_STEP_TIMEOUT_MS=4000`:
+
+```
+▶ Customer cancels after payment (shipping is slow) → refund AND stock released
+  order reached "paid", customer cancels it
+  order c26ff1c4-ad86-4d81-b829-e15e5c32de86 → CANCELLED
+    • order.created          order placed
+    • stock.reserved         stock reserved
+    • payment.completed      payment captured
+    • order.cancelled        cancelled by customer (changed my mind) — compensating: cancel shipping, refund payment, release stock
+
+▶ Payment service hangs → saga deadline (4s) fails the order and compensates
+  order 7129a450-8289-4e26-92ee-824473cb57ce → FAILED
+    • order.created          order placed
+    • stock.reserved         stock reserved
+    • saga.timeout           payment did not respond within 4s — compensating: cancel shipping, refund payment, release stock
 ```
 
 ## Running locally
@@ -178,10 +263,15 @@ npm run dev        # all five services in one terminal
 curl -X POST http://localhost:4000/orders -H "Content-Type: application/json" \
   -d '{"customerEmail":"you@example.com","items":[{"sku":"WIDGET","quantity":2,"unitPriceCents":1500}]}'
 # then GET http://localhost:4000/orders/<id> to see its status + full saga log
+# changed your mind?
+curl -X POST http://localhost:4000/orders/<id>/cancel -H "Content-Type: application/json" \
+  -d '{"reason":"ordered the wrong size"}'
 ```
 
 To force failures on a specific order (to watch compensation), add
 `"faults": { "payment": true }` or `"faults": { "shipping": true }` to the request body.
+To watch a step deadline fire, add `"faults": { "stall": "payment" }` (the order fails
+after `SAGA_STEP_TIMEOUT_MS`, 30s by default).
 
 To see distributed traces, run the full stack in Docker (below) and open Jaeger at
 http://localhost:16686.
@@ -202,9 +292,10 @@ pick the `order-service`, and you'll see one trace spanning order → inventory 
 - **The saga orchestrator is a single logical component.** Fine here, but at scale
   you'd want the saga state machine to be crash-recoverable on its own (e.g., a
   durable workflow engine like Temporal) rather than reconstructed from the event log.
-- **No timeouts on saga steps.** If a service never responds (not fails, just hangs),
-  the order sits in-flight forever. Production sagas add per-step timeouts that trigger
-  compensation.
+- **Deadlines are polled.** The watchdog scans every second
+  (`SAGA_WATCHDOG_INTERVAL_MS`). At high volume you'd schedule a delayed message per
+  step instead (RabbitMQ delayed exchange, or a workflow engine's timers), so a
+  deadline costs nothing until it fires.
 - **The outbox relay polls.** Fine at this scale; at high throughput you'd switch to
   Postgres logical replication (change-data-capture, e.g. Debezium) so events publish
   the instant they're committed rather than on a poll interval.
