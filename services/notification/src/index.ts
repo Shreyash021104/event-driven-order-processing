@@ -28,6 +28,11 @@ async function handle(event: Event): Promise<void> {
         console.log(
           `📧 [notification] Order ${event.orderId}: "We couldn't complete your order (${failedStep}: ${reason})."`
         );
+      } else if (event.name === "order.cancelled") {
+        const { reason } = event.payload as { reason: string };
+        console.log(
+          `📧 [notification] Order ${event.orderId}: "Your order was cancelled (${reason}). Any charge has been refunded."`
+        );
       }
     });
   });
@@ -35,7 +40,7 @@ async function handle(event: Event): Promise<void> {
 
 async function main() {
   await pool.query(DDL);
-  await subscribe("notification", ["order.completed", "order.failed"], handle);
+  await subscribe("notification", ["order.completed", "order.failed", "order.cancelled"], handle);
   console.log("[notification] listening");
 }
 

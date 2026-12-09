@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS orders (
   -- Saga state: the order walks through these as events arrive.
   --   pending -> stock_reserved -> paid -> completed
   --   any step can go -> failed (with compensations run)
+  --   any non-terminal state can go -> cancelled (customer cancelled)
   status TEXT NOT NULL DEFAULT 'pending',
   failed_step TEXT,
   failure_reason TEXT,
@@ -28,6 +29,14 @@ CREATE TABLE IF NOT EXISTS saga_log (
   at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_saga_log_order ON saga_log(order_id, at);
+
+-- Saga step deadline (added after v1; ALTER keeps existing databases working).
+-- Set when the order is placed and pushed forward every time a step answers.
+-- The watchdog fails + compensates any non-terminal order whose deadline has
+-- passed, so a hung participant can no longer leave an order pending forever.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_orders_open_deadline ON orders (deadline_at)
+  WHERE status IN ('pending', 'stock_reserved', 'paid');
 
 ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}

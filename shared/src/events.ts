@@ -16,9 +16,11 @@ export type EventName =
   | "shipping.failed"
   | "order.completed"
   | "order.failed"
+  | "order.cancelled"
   // Compensating (rollback) events, emitted by the saga on failure:
   | "inventory.release"
-  | "payment.refund";
+  | "payment.refund"
+  | "shipping.cancel";
 
 export interface OrderLine {
   sku: string;
@@ -32,7 +34,13 @@ export interface OrderLine {
 export interface Faults {
   payment?: boolean;
   shipping?: boolean;
+  // Simulate a HUNG participant: the named service receives its event but
+  // never answers (no success, no failure). Used to demo and test saga step
+  // deadlines, which are the only thing that can rescue such an order.
+  stall?: StallableStep;
 }
+
+export type StallableStep = "inventory" | "payment" | "shipping";
 
 export interface EventPayloads {
   "order.created": { items: OrderLine[]; customerEmail: string; totalCents: number; faults?: Faults };
@@ -47,8 +55,13 @@ export interface EventPayloads {
   "shipping.failed": { reason: string };
   "order.completed": Record<string, never>;
   "order.failed": { reason: string; failedStep: string };
+  "order.cancelled": { reason: string };
   "inventory.release": { reason: string };
   "payment.refund": { reason: string };
+  // Sent on timeout or customer cancellation, when the saga can't know
+  // whether shipping already ran. Shipping recalls a shipment if one exists,
+  // or records a tombstone so a late payment.completed never dispatches.
+  "shipping.cancel": { reason: string };
 }
 
 // W3C-style trace context carried on every event so a whole order's journey

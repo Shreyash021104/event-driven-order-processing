@@ -9,6 +9,7 @@ import {
   withEventSpan,
   withIdempotency,
   type Event,
+  type Faults,
   type OrderLine,
 } from "@shared/core";
 import type pg from "pg";
@@ -43,23 +44,38 @@ async function seedStock(): Promise<void> {
   `);
 }
 
-async function reserve(client: pg.PoolClient, orderId: string, lines: OrderLine[]): Promise<boolean> {
+type ReserveResult = "reserved" | "insufficient" | "cancelled";
+
+async function reserve(client: pg.PoolClient, orderId: string, lines: OrderLine[]): Promise<ReserveResult> {
+  // A row may already exist for this order only as a tombstone: the saga
+  // gave up (timeout or customer cancel) and its release arrived BEFORE this
+  // order.created did. Reserving now would hold stock for a dead order.
+  const existing = await client.query("SELECT 1 FROM reservations WHERE order_id = $1", [orderId]);
+  if (existing.rowCount) return "cancelled";
   // Atomically decrement each SKU only if enough is available. If any line
-  // can't be satisfied, the whole reservation fails (and the transaction
-  // rolls back, so partial decrements never persist).
+  // can't be satisfied, the whole reservation fails. The savepoint matters:
+  // returning "insufficient" doesn't throw, so the outer transaction still
+  // COMMITs (it must, to record the dedupe row and the stock.failed event).
+  // Without rolling back to the savepoint, the earlier lines' decrements
+  // committed too and leaked stock on every partially-available order.
+  await client.query("SAVEPOINT reserve_lines");
   for (const line of lines) {
     const res = await client.query(
       `UPDATE stock SET available = available - $2
        WHERE sku = $1 AND available >= $2`,
       [line.sku, line.quantity]
     );
-    if (res.rowCount === 0) return false; // insufficient stock (or unknown SKU)
+    if (res.rowCount === 0) {
+      await client.query("ROLLBACK TO SAVEPOINT reserve_lines");
+      return "insufficient"; // insufficient stock (or unknown SKU)
+    }
   }
+  await client.query("RELEASE SAVEPOINT reserve_lines");
   await client.query(
     "INSERT INTO reservations (order_id, lines) VALUES ($1, $2) ON CONFLICT (order_id) DO NOTHING",
     [orderId, JSON.stringify(lines)]
   );
-  return true;
+  return "reserved";
 }
 
 async function handle(event: Event): Promise<void> {
@@ -69,17 +85,25 @@ async function handle(event: Event): Promise<void> {
         const { items, totalCents, faults } = event.payload as {
           items: OrderLine[];
           totalCents: number;
-          faults?: { payment?: boolean; shipping?: boolean };
+          faults?: Faults;
         };
-        const ok = await reserve(client, event.orderId, items);
-        if (ok) {
+        if (faults?.stall === "inventory") {
+          // Demo/test fault: behave like a hung service. Consume the event
+          // and answer nothing; only the saga deadline can rescue the order.
+          console.log(`[inventory] stalling on order ${event.orderId} (fault injection)`);
+          return;
+        }
+        const outcome = await reserve(client, event.orderId, items);
+        if (outcome === "reserved") {
           await enqueue(client, "stock.reserved", event.orderId, {
             reservationId: event.orderId,
             amountCents: totalCents,
             faults,
           });
         } else {
-          await enqueue(client, "stock.failed", event.orderId, { reason: "insufficient stock" });
+          await enqueue(client, "stock.failed", event.orderId, {
+            reason: outcome === "cancelled" ? "order cancelled" : "insufficient stock",
+          });
         }
       } else if (event.name === "inventory.release") {
         // Compensation: put the reserved quantities back, exactly once.
@@ -98,6 +122,14 @@ async function handle(event: Event): Promise<void> {
           await client.query("UPDATE reservations SET released = true WHERE order_id = $1", [
             event.orderId,
           ]);
+        } else if (!reservation) {
+          // Nothing reserved (yet). Record a released tombstone so that if
+          // the order.created is still on its way (a slow or retried
+          // delivery), reserve() refuses it instead of leaking stock.
+          await client.query(
+            "INSERT INTO reservations (order_id, lines, released) VALUES ($1, '[]', true) ON CONFLICT (order_id) DO NOTHING",
+            [event.orderId]
+          );
         }
       }
     });
