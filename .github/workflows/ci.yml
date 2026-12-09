@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# Least privilege: CI only needs to read the code.
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -41,6 +45,8 @@ jobs:
       DB_PAYMENT_SVC: postgres://postgres:postgres@localhost:5432/payment_svc
       DB_SHIPPING_SVC: postgres://postgres:postgres@localhost:5432/shipping_svc
       DB_NOTIFICATION_SVC: postgres://postgres:postgres@localhost:5432/notification_svc
+      # Short saga step deadline so the timeout scenarios finish in seconds.
+      SAGA_STEP_TIMEOUT_MS: "4000"
 
     steps:
       - uses: actions/checkout@v4
@@ -48,11 +54,14 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install dependencies (exactly what the lockfile pins)
+        run: npm ci
 
       - name: Typecheck all services
         run: npm run typecheck
+
+      - name: Unit tests (validation + saga state machine)
+        run: npm run test:unit
 
       - name: Create per-service databases
         run: npm run migrate
@@ -67,7 +76,7 @@ jobs:
             sleep 2
           done
 
-      - name: Run the saga + idempotency integration test
+      - name: Run the saga, deadline, cancel and idempotency integration test
         run: npm run test:saga
 
       - name: Dump service logs on failure
