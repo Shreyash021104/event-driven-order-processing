@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Saga Dashboard</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>Saga dashboard</h1>
+      <p class="sub">Every order's saga, live from the order service. Launch a scenario and watch it run, fail, compensate or time out.</p>
+    </div>
+    <span id="conn" class="conn conn-wait" role="status">connecting</span>
+  </header>
+
+  <section class="tiles" aria-label="Saga health, last 24 hours">
+    <div class="tile"><span class="k">In flight</span><span class="v" id="t-inflight">-</span></div>
+    <div class="tile"><span class="k">Completed</span><span class="v ok" id="t-completed">-</span></div>
+    <div class="tile"><span class="k">Failed</span><span class="v bad" id="t-failed">-</span></div>
+    <div class="tile"><span class="k">Cancelled</span><span class="v warn" id="t-cancelled">-</span></div>
+    <div class="tile"><span class="k">p50 / p95 to complete</span><span class="v" id="t-latency">-</span></div>
+    <div class="tile"><span class="k">Compensations</span><span class="v" id="t-comp">-</span></div>
+    <div class="tile"><span class="k">Timeouts</span><span class="v" id="t-timeouts">-</span></div>
+  </section>
+
+  <section class="launch" aria-label="Place a demo order">
+    <h2>Run a scenario</h2>
+    <div class="launch-row">
+      <label for="email">Customer email</label>
+      <input id="email" type="email" value="demo@example.com" maxlength="254" autocomplete="off">
+    </div>
+    <div class="scenarios" id="scenarios"></div>
+    <p class="hint" id="launch-msg" aria-live="polite"></p>
+  </section>
+
+  <main class="grid">
+    <section class="panel" aria-label="Recent orders">
+      <h2>Orders <span class="muted">(latest 50)</span></h2>
+      <div class="filter">
+        <label for="status-filter">Status</label>
+        <select id="status-filter">
+          <option value="">all</option>
+          <option>pending</option><option>stock_reserved</option><option>paid</option>
+          <option>completed</option><option>failed</option><option>cancelled</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Order</th><th>Customer</th><th>Total</th><th>Status</th><th>Placed</th></tr></thead>
+          <tbody id="orders"></tbody>
+        </table>
+      </div>
+      <p class="empty" id="orders-empty" hidden>No orders yet. Run a scenario above.</p>
+    </section>
+
+    <section class="panel" aria-label="Order detail">
+      <h2>Saga timeline</h2>
+      <div id="detail" class="detail">
+        <p class="empty">Select an order to see each step, how long it took, and every compensation.</p>
+      </div>
+    </section>
+
+    <section class="panel feed-panel" aria-label="Live event feed">
+      <h2>Live feed</h2>
+      <ol id="feed" class="feed"></ol>
+    </section>
+  </main>
+
+  <footer class="foot">
+    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code>
+  </footer>
+</body>
+</html>

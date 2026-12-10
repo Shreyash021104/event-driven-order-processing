@@ -15,16 +15,27 @@ import { ORDER_DDL } from "./schema.js";
 import { abortSaga, lockOrder, makeSagaHandler } from "./saga.js";
 import { isTerminal } from "./state.js";
 import { startDeadlineWatchdog } from "./watchdog.js";
+import { buildTimeline, cursorMax, parseCursor } from "./feed.js";
+import { LiveFeed, fetchFeedAfter, fetchFeedLatest } from "./live.js";
+import { parseWindowHours, sagaStats } from "./stats.js";
+import { fileURLToPath } from "node:url";
 
 const STATUSES = ["pending", "stock_reserved", "paid", "completed", "failed", "cancelled"];
 
 initTracing("order-service");
 const pool = createPool(process.env.DATABASE_URL);
+// The dashboard is a demo and operator tool: it shows customer emails and can
+// place and cancel orders. On by default for local use; set
+// DASHBOARD_ENABLED=false wherever the order service is reachable by strangers.
+const dashboardEnabled = process.env.DASHBOARD_ENABLED !== "false";
+const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 
 async function main() {
   await pool.query(ORDER_DDL);
   startOutboxRelay(pool);
   startDeadlineWatchdog(pool);
+  const feed = new LiveFeed(pool, { maxClients: Number(process.env.FEED_MAX_CLIENTS ?? 100) || 100 });
+  await feed.start();
 
   // The order service tracks saga state + orchestrates compensation. It
   // listens to every event that affects an order's lifecycle.
@@ -44,7 +55,85 @@ async function main() {
   const app = express();
   app.use(express.json());
 
-  app.get("/health", (_req, res) => res.json({ ok: true, service: "order" }));
+  app.get("/health", (_req, res) =>
+    res.json({ ok: true, service: "order", liveFeed: feed.isListening, feedClients: feed.clientCount })
+  );
+
+  // --- Live saga dashboard -------------------------------------------------
+  // Static files only (no inline script), served with a strict CSP so any
+  // customer-supplied text the page shows (emails, cancel reasons) can never
+  // run as code even if a rendering bug slipped in.
+  if (dashboardEnabled) {
+    app.get("/", (_req, res) => res.redirect(302, "/dashboard/"));
+    app.use(
+      "/dashboard",
+      (_req, res, next) => {
+        res.set({
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+        });
+        next();
+      },
+      express.static(PUBLIC_DIR, { index: "dashboard.html", fallthrough: false })
+    );
+  }
+
+  // Saga transitions as a pollable JSON feed: GET /events?after=<id>&limit=<n>,
+  // or GET /events?latest=<n> for the newest n. `next` is the cursor to pass
+  // as `after` (or to /events/stream) to continue from there.
+  app.get("/events", async (req, res) => {
+    if (req.query.latest !== undefined) {
+      const latest = Number(req.query.latest);
+      if (!Number.isInteger(latest) || latest < 1 || latest > 500) {
+        res.status(400).json({ error: "latest must be an integer from 1 to 500" });
+        return;
+      }
+      const events = await fetchFeedLatest(pool, latest);
+      res.json({ events, next: events.reduce((acc, e) => cursorMax(acc, e.id), "0") });
+      return;
+    }
+    const cursor = parseCursor(req.query.after);
+    const limit = req.query.limit === undefined ? 100 : Number(req.query.limit);
+    if (cursor === null || !Number.isInteger(limit) || limit < 1 || limit > 500) {
+      res.status(400).json({ error: "after must be a non-negative integer id and limit an integer from 1 to 500" });
+      return;
+    }
+    const events = await fetchFeedAfter(pool, cursor, limit);
+    const next = events.reduce((acc, e) => cursorMax(acc, e.id), cursor);
+    res.json({ events, next });
+  });
+
+  // The same feed pushed live as Server-Sent Events. Browsers reconnect on
+  // their own and send Last-Event-ID, so they get what they missed.
+  app.get("/events/stream", async (req, res) => {
+    const cursor = parseCursor(req.get("Last-Event-ID") ?? req.query.after);
+    if (cursor === null) {
+      res.status(400).json({ error: "Last-Event-ID / after must be a non-negative integer id" });
+      return;
+    }
+    try {
+      if ((await feed.attach(res, cursor)) === "full") {
+        res.status(503).set("Retry-After", "10").json({ error: "too many live feed connections, try again shortly" });
+      }
+    } catch (err) {
+      console.error("[order] live feed attach failed:", err);
+      if (!res.headersSent) res.status(500).json({ error: "live feed unavailable" });
+      else res.end();
+    }
+  });
+
+  // Saga health: state counts, end-to-end completion p50/p95, failures by step,
+  // compensations, timeouts and late answers. GET /stats?hours=24
+  app.get("/stats", async (req, res) => {
+    const hours = parseWindowHours(req.query.hours);
+    if (hours === null) {
+      res.status(400).json({ error: "hours must be an integer from 1 to 720" });
+      return;
+    }
+    res.json(await sagaStats(pool, hours));
+  });
 
   // Place an order: persist it and enqueue order.created in ONE transaction
   // (outbox), so the order and its kickoff event commit atomically.
@@ -111,7 +200,7 @@ async function main() {
       "SELECT event_name, note, at FROM saga_log WHERE order_id = $1 ORDER BY at",
       [req.params.id]
     );
-    res.json({ order: rows[0], sagaLog: log.rows });
+    res.json({ order: rows[0], sagaLog: log.rows, timeline: buildTimeline(log.rows) });
   });
 
   // Cancel an in-flight order. Works at any point before it completes: the
