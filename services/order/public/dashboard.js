@@ -1,0 +1,311 @@
+// Saga dashboard. Plain browser JavaScript, no build step, no third-party code.
+// Every piece of server data is rendered with textContent (never innerHTML),
+// because notes can carry customer-supplied text such as cancel reasons.
+"use strict";
+
+(function () {
+  const SCENARIOS = [
+    { id: "happy", label: "Happy path", items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1999 }] },
+    { id: "payment-fails", label: "Payment fails", faults: { payment: true }, items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1999 }] },
+    { id: "shipping-fails", label: "Shipping fails", faults: { shipping: true }, items: [{ sku: "GADGET", quantity: 1, unitPriceCents: 4999 }] },
+    { id: "payment-hangs", label: "Payment hangs (deadline)", faults: { stall: "payment" }, items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1999 }] },
+    { id: "out-of-stock", label: "Out of stock", items: [{ sku: "OUT", quantity: 1, unitPriceCents: 500 }] },
+  ];
+  const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+  const FEED_MAX = 60;
+
+  const $ = (id) => document.getElementById(id);
+  const orders = new Map(); // id -> order row
+  const seenEvents = new Set(); // saga_log ids already shown (backlog and live can overlap)
+  let selected = null;
+  let statsTimer = null;
+  let detailTimer = null;
+
+  function el(tag, opts, children) {
+    const node = document.createElement(tag);
+    if (opts) {
+      if (opts.cls) node.className = opts.cls;
+      if (opts.text !== undefined) node.textContent = String(opts.text);
+      if (opts.title) node.title = opts.title;
+    }
+    for (const c of children || []) node.append(c);
+    return node;
+  }
+
+  const short = (id) => String(id).slice(0, 8);
+  const money = (cents) => "$" + (Number(cents) / 100).toFixed(2);
+  const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour12: false });
+  function ms(n) {
+    if (n === null || n === undefined) return "-";
+    return n < 1000 ? n + " ms" : (n / 1000).toFixed(n < 10000 ? 2 : 1) + " s";
+  }
+  function pair(a, b) {
+    // "491 / 655 ms" rather than "491 ms / 655 ms", so the tile stays on one line
+    if (a < 1000 && b < 1000) return a + " / " + b + " ms";
+    return (a / 1000).toFixed(1) + " / " + (b / 1000).toFixed(1) + " s";
+  }
+  function ago(iso) {
+    const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (s < 60) return s + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    return Math.floor(s / 3600) + "h ago";
+  }
+
+  async function api(path, init) {
+    const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, init));
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const detail = Array.isArray(body.details) ? ": " + body.details.join("; ") : "";
+      throw new Error((body.error || "HTTP " + res.status) + detail);
+    }
+    return body;
+  }
+
+  // ---- stats tiles ----
+  async function loadStats() {
+    try {
+      const s = await api("/stats");
+      $("t-inflight").textContent = s.inFlight;
+      $("t-completed").textContent = s.byStatus.completed;
+      $("t-failed").textContent = s.byStatus.failed;
+      $("t-cancelled").textContent = s.byStatus.cancelled;
+      $("t-latency").textContent = s.completion.count ? pair(s.completion.p50Ms, s.completion.p95Ms) : "-";
+      $("t-comp").textContent = s.compensationsTriggered;
+      $("t-timeouts").textContent = s.timeouts;
+    } catch (e) {
+      /* tiles keep their last values; the connection badge shows outages */
+    }
+  }
+  function scheduleStats() {
+    if (statsTimer) return;
+    statsTimer = setTimeout(() => {
+      statsTimer = null;
+      loadStats();
+    }, 400);
+  }
+
+  // ---- orders table ----
+  async function loadOrders() {
+    const status = $("status-filter").value;
+    const body = await api("/orders" + (status ? "?status=" + encodeURIComponent(status) : ""));
+    orders.clear();
+    for (const o of body.orders) orders.set(o.id, o);
+    renderOrders();
+  }
+
+  function renderOrders(flashId) {
+    const tbody = $("orders");
+    const filter = $("status-filter").value;
+    const rows = [...orders.values()]
+      .filter((o) => !filter || o.status === filter)
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+      .slice(0, 50);
+    tbody.replaceChildren(
+      ...rows.map((o) => {
+        const tr = el("tr", { cls: (o.id === selected ? "sel " : "") + (o.id === flashId ? "flash" : "") }, [
+          el("td", { cls: "id", text: short(o.id), title: o.id }),
+          el("td", { text: o.customer_email }),
+          el("td", { cls: "num", text: money(o.total_cents) }),
+          el("td", {}, [el("span", { cls: "pill s-" + o.status, text: o.status + (o.failed_step ? " @ " + o.failed_step : "") })]),
+          el("td", { text: ago(o.created_at), title: o.created_at }),
+        ]);
+        tr.tabIndex = 0;
+        tr.addEventListener("click", () => select(o.id));
+        tr.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") select(o.id);
+        });
+        return tr;
+      })
+    );
+    $("orders-empty").hidden = rows.length > 0;
+  }
+
+  // ---- order detail + timeline ----
+  function select(id) {
+    selected = id;
+    renderOrders();
+    loadDetail();
+  }
+
+  async function loadDetail() {
+    if (!selected) return;
+    const id = selected;
+    let body;
+    try {
+      body = await api("/orders/" + encodeURIComponent(id));
+    } catch (e) {
+      $("detail").replaceChildren(el("p", { cls: "empty", text: "Could not load order: " + e.message }));
+      return;
+    }
+    if (selected !== id) return; // user clicked another order meanwhile
+    const o = body.order;
+    orders.set(o.id, Object.assign(orders.get(o.id) || {}, o));
+
+    const facts = el("dl", {}, [
+      el("dt", { text: "Order" }), el("dd", { text: o.id }),
+      el("dt", { text: "Customer" }), el("dd", { text: o.customer_email }),
+      el("dt", { text: "Items" }), el("dd", { text: o.items.map((i) => i.quantity + " x " + i.sku).join(", ") }),
+      el("dt", { text: "Total" }), el("dd", { text: money(o.total_cents) }),
+      el("dt", { text: "Status" }), el("dd", {}, [el("span", { cls: "pill s-" + o.status, text: o.status })]),
+    ]);
+    if (o.failure_reason) facts.append(el("dt", { text: "Reason" }), el("dd", { text: o.failure_reason }));
+    if (o.deadline_at && !TERMINAL.has(o.status)) {
+      facts.append(el("dt", { text: "Step deadline" }), el("dd", { text: clock(o.deadline_at) }));
+    }
+
+    const timeline = el(
+      "ol",
+      { cls: "timeline" },
+      body.timeline.map((step) =>
+        el("li", { cls: "k-" + step.kind }, [
+          el("span", { cls: "ev", text: step.event }),
+          el("span", { cls: "t", text: "+" + ms(step.sincePlacedMs) + (step.sincePreviousMs ? " (step " + ms(step.sincePreviousMs) + ")" : "") }),
+          el("span", { cls: "note", text: step.note || "" }),
+        ])
+      )
+    );
+
+    const children = [facts, timeline];
+    if (!TERMINAL.has(o.status)) {
+      const btn = el("button", { cls: "danger", text: "Cancel order" });
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api("/orders/" + encodeURIComponent(o.id) + "/cancel", {
+            method: "POST",
+            body: JSON.stringify({ reason: "cancelled from dashboard" }),
+          });
+        } catch (e) {
+          btn.disabled = false;
+          $("launch-msg").textContent = "Cancel failed: " + e.message;
+        }
+      });
+      children.push(el("div", { cls: "actions" }, [btn]));
+    }
+    $("detail").replaceChildren(...children);
+  }
+
+  function scheduleDetail() {
+    if (detailTimer) return;
+    detailTimer = setTimeout(() => {
+      detailTimer = null;
+      loadDetail();
+    }, 150);
+  }
+
+  // ---- live feed ----
+  function addFeedItem(e) {
+    const feed = $("feed");
+    const li = el("li", {}, [
+      el("span", { cls: "ts", text: clock(e.at) }),
+      el("span", { cls: "oid", text: short(e.orderId), title: e.orderId }),
+      el("span", { cls: "ev", text: e.event }),
+      el("span", { cls: "note", text: e.note || "" }),
+    ]);
+    li.addEventListener("click", () => select(e.orderId));
+    feed.prepend(li);
+    while (feed.children.length > FEED_MAX) feed.lastChild.remove();
+  }
+
+  function onSaga(e) {
+    if (seenEvents.has(e.id)) return;
+    seenEvents.add(e.id);
+    if (seenEvents.size > 5000) seenEvents.delete(seenEvents.values().next().value);
+    addFeedItem(e);
+    const known = orders.get(e.orderId);
+    if (known && !(TERMINAL.has(e.status) && known.status !== e.status)) {
+      known.status = e.status;
+      renderOrders(e.orderId);
+    } else {
+      // New order, or one that just finished (its failed step / reason changed): reload the list.
+      loadOrders().catch(() => {});
+    }
+    if (e.orderId === selected) scheduleDetail();
+    scheduleStats();
+  }
+
+  function setConn(state, text) {
+    const c = $("conn");
+    c.className = "conn conn-" + state;
+    c.textContent = text;
+  }
+
+  function connect(cursor) {
+    // `after` is only used for the first connection; on automatic reconnects
+    // the browser sends Last-Event-ID, which the server prefers.
+    const es = new EventSource("/events/stream?after=" + encodeURIComponent(cursor));
+    es.addEventListener("hello", () => setConn("live", "live"));
+    es.addEventListener("saga", (m) => onSaga(JSON.parse(m.data)));
+    es.addEventListener("resync", () => {
+      loadOrders().catch(() => {});
+      loadStats();
+      scheduleDetail();
+    });
+    es.onerror = () => {
+      // EventSource retries by itself and sends Last-Event-ID on reconnect.
+      setConn(es.readyState === EventSource.CLOSED ? "down" : "wait", es.readyState === EventSource.CLOSED ? "disconnected" : "reconnecting");
+      if (es.readyState === EventSource.CLOSED) {
+        // Gave up (e.g. a 503 when the server is full): start again later from the newest id we saw.
+        const last = [...seenEvents].reduce((a, b) => (BigInt(a) >= BigInt(b) ? a : b), cursor);
+        setTimeout(() => connect(last), 5000);
+      }
+    };
+  }
+
+  // ---- scenario launcher ----
+  function buildLauncher() {
+    const wrap = $("scenarios");
+    for (const s of SCENARIOS) {
+      const b = el("button", { text: s.label });
+      b.dataset.scenario = s.id;
+      b.addEventListener("click", async () => {
+        const email = $("email").value.trim() || "demo@example.com";
+        const items = s.items.map((i) => Object.assign({}, i));
+        const totalCents = items.reduce((sum, i) => sum + i.quantity * i.unitPriceCents, 0);
+        const payload = { customerEmail: email, items, totalCents };
+        if (s.faults) payload.faults = s.faults;
+        b.disabled = true;
+        try {
+          const created = await api("/orders", { method: "POST", body: JSON.stringify(payload) });
+          $("launch-msg").textContent = s.label + ": placed order " + short(created.id) + ". Watch it in the timeline.";
+          orders.set(created.id, {
+            id: created.id,
+            customer_email: email,
+            total_cents: totalCents,
+            status: created.status,
+            failed_step: null,
+            created_at: new Date().toISOString(),
+          });
+          select(created.id);
+        } catch (e) {
+          $("launch-msg").textContent = s.label + " failed: " + e.message;
+        } finally {
+          b.disabled = false;
+        }
+      });
+      wrap.append(b);
+    }
+  }
+
+  async function init() {
+    buildLauncher();
+    $("status-filter").addEventListener("change", () => loadOrders().catch(() => {}));
+    // Show the most recent transitions, then stream everything after them.
+    let cursor = "0";
+    try {
+      const recent = await api("/events?latest=" + FEED_MAX);
+      for (const e of recent.events) {
+        seenEvents.add(e.id);
+        addFeedItem(e);
+      }
+      cursor = recent.next;
+    } catch (e) {
+      /* the stream reports its own state */
+    }
+    await Promise.all([loadOrders().catch(() => {}), loadStats()]);
+    connect(cursor);
+    setInterval(() => renderOrders(), 15000); // refresh the "placed ... ago" column
+  }
+
+  init();
+})();

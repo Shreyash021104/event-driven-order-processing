@@ -38,6 +38,21 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_orders_open_deadline ON orders (deadline_at)
   WHERE status IN ('pending', 'stock_reserved', 'paid');
 
+-- Live saga feed: tell listeners about every new saga transition. NOTIFY is
+-- delivered only when the inserting transaction commits, so the dashboard
+-- never shows a transition that rolled back. The payload is just the row id
+-- (NOTIFY payloads must stay under 8000 bytes); listeners fetch the row.
+CREATE OR REPLACE FUNCTION notify_saga_log() RETURNS trigger AS $fn$
+BEGIN
+  PERFORM pg_notify('saga_log', NEW.id::text);
+  RETURN NEW;
+END;
+$fn$ LANGUAGE plpgsql;
+-- CREATE OR REPLACE TRIGGER (Postgres 14+) is idempotent across restarts and replicas.
+CREATE OR REPLACE TRIGGER saga_log_notify AFTER INSERT ON saga_log
+  FOR EACH ROW EXECUTE FUNCTION notify_saga_log();
+CREATE INDEX IF NOT EXISTS idx_orders_created ON orders (created_at DESC);
+
 ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}
 `;

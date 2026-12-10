@@ -15,6 +15,40 @@ of failing, a per-step deadline fails the order and compensates it, and a custom
   <em>Each order's saga journey — including automatic compensation (rollback) when a step fails. (<a href="docs/demo.mp4">full-quality video</a>)</em>
 </p>
 
+## Watch it live: the saga dashboard
+
+Start the services and open **http://localhost:4000/**. Click a scenario (happy path,
+payment fails, shipping fails, payment hangs, out of stock) and watch the order move
+through each step, fail, compensate or time out, with the time each step took. You can
+cancel any in-flight order from its timeline.
+
+<p align="center">
+  <img src="docs/dashboard.png" alt="Saga dashboard: health tiles, scenario buttons, the latest orders with their status, a selected order's saga timeline showing shipping failed and the refund plus stock release, and a live event feed" width="100%" />
+  <br>
+  <em>Real screenshot from a local run with <code>SAGA_STEP_TIMEOUT_MS=4000</code>: seven orders, one timed out while payment hung.</em>
+</p>
+
+How it stays live without polling: a trigger on `saga_log` calls `pg_notify` with the
+new row's id. Postgres delivers a notification only when the transaction commits, so
+the page never shows a step that rolled back. The order service holds **one**
+`LISTEN` connection however many people are watching (100 open streams added one
+Postgres connection and about 2 MB of memory in a local measurement), fetches the
+notified rows and pushes them to browsers as Server-Sent Events. If a browser drops,
+it reconnects with `Last-Event-ID` and gets exactly the steps it missed.
+
+The dashboard shows customer emails and can place and cancel orders. It is on by
+default for local use; set `DASHBOARD_ENABLED=false` anywhere strangers can reach the
+order service. It is served with a strict Content-Security-Policy (no inline script)
+and renders all data as text, so a hostile cancel reason cannot run as code.
+
+## How this compares
+
+| Alternative | What you get there | What this repo adds |
+|---|---|---|
+| [Temporal](https://docs.temporal.io/web-ui) | A durable workflow engine with a Web UI that shows each workflow's event history as a timeline | The same "what happened to this order?" view, built from Postgres and RabbitMQ alone, in code you can read end to end |
+| [Eventuate Tram Sagas](https://github.com/eventuate-tram/eventuate-tram-sagas) | Saga orchestration framework for Java | Node.js and TypeScript, no framework to adopt |
+| [Saga Bus](https://d-e-a-n-f.github.io/saga-bus/docs) | A saga orchestration library for TypeScript | A tested transactional outbox, step deadlines and a live dashboard, as a reference app rather than a library |
+
 ## The problem this is built around
 
 Synchronous REST is easy: call inventory, call payment, call shipping, return. But that
@@ -195,9 +229,13 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | Method and path | What it does |
 |---|---|
 | `POST /orders` | Place an order. Body: `customerEmail`, `items[]` of `{sku, quantity, unitPriceCents}`, optional `faults`. Returns `201` with `id`, `totalCents`, `deadlineAt`; `400` with a `details` list naming every invalid field. |
-| `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at` and the full saga log. |
+| `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at`, the full saga log, and a `timeline` with time since placed, time per step and each step's kind (`forward`, `failure`, `compensation`, `ignored`). |
 | `GET /orders?status=failed` | Latest 50 orders, optionally filtered by `pending`, `stock_reserved`, `paid`, `completed`, `failed` or `cancelled`. |
 | `POST /orders/:id/cancel` | Cancel an in-flight order (optional `reason`). `202` with `previousStatus`; `409` if it already completed, failed or was cancelled; `404` if unknown. |
+| `GET /events/stream` | Every saga transition, pushed live as Server-Sent Events (`event: saga`, `id` = saga log id). Resumes from `Last-Event-ID` or `?after=<id>`. At most `FEED_MAX_CLIENTS` (100) open streams, then `503`. |
+| `GET /events?after=<id>&limit=<n>` | The same feed as JSON pages; `next` is the cursor for the following call. `?latest=<n>` returns the newest n. |
+| `GET /stats?hours=24` | Saga health for orders placed in the window: counts per status, completion time p50/p95/max, failures per step, compensations, timeouts and late answers ignored. |
+| `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). Off with `DASHBOARD_ENABLED=false`. |
 
 Validation is strict on purpose: quantities must be whole numbers from 1 to 10,000,
 prices whole cents from 0, SKUs unique per order. Before this, a negative quantity
@@ -218,7 +256,7 @@ SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all five services, 4s step deadline
 npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
 ```
 
-It runs 36 checks across 11 scenarios: (1) happy path reaches `completed`; (2) payment
+It runs 55 checks across 12 scenarios: (1) happy path reaches `completed`; (2) payment
 failure releases reserved stock; (3) shipping failure refunds payment **and** releases
 stock; (4) a duplicated event decrements stock exactly once; (5) a hung payment
 service times out and compensates; (6) a payment arriving after the timeout is
@@ -226,7 +264,9 @@ ignored and never shipped; (7) cancelling a paid order refunds and releases; (8)
 cancel that overtakes `order.created` leaves a tombstone so the late reservation is
 refused; (9) cancelling a finished order is a `409`; (10) invalid orders get a `400`
 and never touch stock; (11) a multi-line order with one unavailable line doesn't leak
-the other lines' stock. There's also a narrated walkthrough:
+the other lines' stock; (12) the live feed pushes a saga as it runs, resumes from
+`Last-Event-ID` without repeats, `/stats` and the order timeline agree with what
+happened, and the dashboard is served with a strict CSP. There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey
@@ -262,7 +302,8 @@ npm run dev        # all five services in one terminal
 # place an order:
 curl -X POST http://localhost:4000/orders -H "Content-Type: application/json" \
   -d '{"customerEmail":"you@example.com","items":[{"sku":"WIDGET","quantity":2,"unitPriceCents":1500}]}'
-# then GET http://localhost:4000/orders/<id> to see its status + full saga log
+# then open http://localhost:4000/ to watch it in the dashboard,
+# or GET http://localhost:4000/orders/<id> for its status + full saga log
 # changed your mind?
 curl -X POST http://localhost:4000/orders/<id>/cancel -H "Content-Type: application/json" \
   -d '{"reason":"ordered the wrong size"}'
@@ -299,6 +340,10 @@ pick the `order-service`, and you'll see one trace spanning order → inventory 
 - **The outbox relay polls.** Fine at this scale; at high throughput you'd switch to
   Postgres logical replication (change-data-capture, e.g. Debezium) so events publish
   the instant they're committed rather than on a poll interval.
+- **The live feed fans out from each order-service replica.** Every replica
+  `LISTEN`s and serves its own browsers, which is fine for an operator dashboard. For
+  thousands of viewers you'd put the stream behind a dedicated push service and
+  stop hitting the orders database per notification.
 - **Dead-letter queues are inspected manually.** A real system needs alerting on DLQ
   depth and tooling to replay dead-lettered messages after a fix.
 
