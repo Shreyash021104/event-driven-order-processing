@@ -15,6 +15,9 @@
 //  10. Input validation   — bad orders are rejected with 400 before the bus
 //  11. Partial stock      — a multi-line order with one unavailable line
 //                           doesn't leak the other lines' stock
+//  12. Live dashboard     — the SSE feed pushes a saga as it runs, resumes
+//                           from Last-Event-ID, /stats and timelines agree,
+//                           and /dashboard/ is served with a strict CSP
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -67,6 +70,57 @@ async function cancel(orderId: string): Promise<{ status: number; body: any }> {
     body: JSON.stringify({ reason: "changed my mind" }),
   });
   return { status: res.status, body: await res.json() };
+}
+
+type SseFrame = { id?: string; event?: string; data: any };
+
+/** Read Server-Sent Events frames until `until` returns true or timeoutMs passes. */
+async function readSse(
+  path: string,
+  headers: Record<string, string>,
+  until: (frames: SseFrame[]) => boolean,
+  timeoutMs = 15000,
+  onOpen?: () => Promise<void>
+): Promise<SseFrame[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const frames: SseFrame[] = [];
+  try {
+    const res = await fetch(`${ORDER_URL}${path}`, { headers, signal: ctrl.signal });
+    if (!res.ok || !res.body) throw new Error(`stream failed: ${res.status}`);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let opened = false;
+    while (!until(frames)) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (raw.startsWith(":")) continue; // heartbeat comment
+        const f: SseFrame = { data: null };
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("id: ")) f.id = line.slice(4);
+          else if (line.startsWith("event: ")) f.event = line.slice(7);
+          else if (line.startsWith("data: ")) f.data = JSON.parse(line.slice(6));
+        }
+        frames.push(f);
+        if (!opened && f.event === "hello" && onOpen) {
+          opened = true;
+          await onOpen();
+        }
+      }
+    }
+  } catch (err) {
+    if ((err as Error).name !== "AbortError") throw err;
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort();
+  }
+  return frames;
 }
 
 let failures = 0;
@@ -245,6 +299,70 @@ async function main() {
   });
   check("order fails at inventory", (await waitForStatus(o11)) === "failed");
   check("available lines were not decremented", (await stock("WIDGET")) === before11, `got ${await stock("WIDGET")}, expected ${before11}`);
+
+  // --- 12. Live dashboard: SSE feed, resume, stats, timeline ---
+  console.log("\n[12] Live saga feed, stats and dashboard");
+  const head = await (await fetch(`${ORDER_URL}/events?latest=1`)).json();
+  let o12 = "";
+  const live = await readSse(
+    `/events/stream?after=${head.next}`,
+    {},
+    (fs) => fs.some((f) => f.data?.orderId === o12 && f.data?.event === "payment.failed"),
+    20000,
+    async () => {
+      o12 = await placeOrder({
+        customerEmail: "live@example.com",
+        items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 100 }],
+        faults: { payment: true },
+      });
+    }
+  );
+  const mine = live.filter((f) => f.event === "saga" && f.data.orderId === o12);
+  check("stream opens with a hello frame", live[0]?.event === "hello");
+  check(
+    "stream pushes the saga as it runs",
+    JSON.stringify(mine.map((f) => f.data.event)) === JSON.stringify(["order.created", "stock.reserved", "payment.failed"]),
+    JSON.stringify(mine.map((f) => f.data.event))
+  );
+  check("each frame's SSE id is its saga_log id", mine.every((f) => f.id === f.data.id));
+  check("last frame carries the order's failed status", mine[mine.length - 1]?.data.status === "failed");
+
+  const resumed = await readSse(
+    "/events/stream",
+    { "Last-Event-ID": mine[0]?.id ?? "0" },
+    (fs) => fs.filter((f) => f.event === "saga" && f.data.orderId === o12).length >= 2,
+    5000
+  );
+  check(
+    "reconnecting with Last-Event-ID replays only what was missed",
+    JSON.stringify(resumed.filter((f) => f.event === "saga" && f.data.orderId === o12).map((f) => f.data.event)) ===
+      JSON.stringify(["stock.reserved", "payment.failed"])
+  );
+  check("malformed Last-Event-ID is a 400", (await fetch(`${ORDER_URL}/events/stream`, { headers: { "Last-Event-ID": "abc" } })).status === 400);
+
+  const page = await (await fetch(`${ORDER_URL}/events?after=${head.next}&limit=500`)).json();
+  check("JSON feed returns the same transitions", page.events.filter((e: any) => e.orderId === o12).length === 3);
+  check("JSON feed next cursor moves forward", BigInt(page.next) >= BigInt(mine[mine.length - 1]?.id ?? "0"));
+
+  const detail12 = await getOrder(o12);
+  const timeline = (detail12 as any).timeline as Array<{ event: string; kind: string; sincePlacedMs: number }>;
+  check("order detail includes a timeline", Array.isArray(timeline) && timeline.length === 3);
+  check("timeline marks the compensating failure", timeline?.[2]?.kind === "compensation");
+  check("timeline durations never go backwards", timeline.every((t, i) => i === 0 || t.sincePlacedMs >= timeline[i - 1].sincePlacedMs));
+
+  const stats = await (await fetch(`${ORDER_URL}/stats`)).json();
+  const statusSum = Object.values(stats.byStatus as Record<string, number>).reduce((a, b) => a + b, 0);
+  check("stats status counts add up to the order total", statusSum === stats.orders && stats.orders > 0);
+  check("stats has completion percentiles", stats.completion.count >= 1 && stats.completion.p95Ms >= stats.completion.p50Ms);
+  check("stats counted the payment failures", (stats.failuresByStep.payment ?? 0) >= 2);
+  check("stats counted the step timeout", stats.timeouts >= 1);
+  check("bad stats window is a 400", (await fetch(`${ORDER_URL}/stats?hours=0`)).status === 400);
+
+  const dash = await fetch(`${ORDER_URL}/dashboard/`);
+  const csp = dash.headers.get("content-security-policy") ?? "";
+  check("dashboard is served", dash.status === 200 && (await dash.text()).includes("Saga dashboard"));
+  check("dashboard has a strict CSP (no inline script)", csp.includes("script-src 'self'") && !csp.includes("unsafe-inline"));
+  check("dashboard script is served", (await fetch(`${ORDER_URL}/dashboard/dashboard.js`)).status === 200);
 
   await inventory.end();
   await payment.end();
