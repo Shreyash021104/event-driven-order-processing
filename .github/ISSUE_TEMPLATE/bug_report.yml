@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in the saga, outbox, consumers or dashboard behaves wrongly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems: please do not open an issue, follow SECURITY.md instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the order id and its saga timeline from GET /orders/<id> or the dashboard if you have it.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The request body you sent (with any `faults`), and how you ran the services (npm run dev or docker compose).
+      placeholder: |
+        1. SAGA_STEP_TIMEOUT_MS=4000 npm run dev
+        2. curl -X POST localhost:4000/orders ...
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Node.js, Postgres and RabbitMQ versions, and the commit you are on.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Service logs
+      render: text
