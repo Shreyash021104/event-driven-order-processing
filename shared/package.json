@@ -13,11 +13,11 @@
     "@opentelemetry/resources": "^1.30.0",
     "@opentelemetry/sdk-trace-base": "^1.30.0",
     "@opentelemetry/semantic-conventions": "^1.28.0",
-    "amqplib": "^0.10.5",
+    "amqplib": "^2.4.3",
     "pg": "^8.13.1"
   },
   "devDependencies": {
-    "@types/amqplib": "^0.10.6",
+    "@types/amqplib": "^2.2.1",
     "@types/pg": "^8.11.10"
   }
 }
