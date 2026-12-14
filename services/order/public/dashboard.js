@@ -10,6 +10,7 @@
     { id: "shipping-fails", label: "Shipping fails", faults: { shipping: true }, items: [{ sku: "GADGET", quantity: 1, unitPriceCents: 4999 }] },
     { id: "payment-hangs", label: "Payment hangs (deadline)", faults: { stall: "payment" }, items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1999 }] },
     { id: "out-of-stock", label: "Out of stock", items: [{ sku: "OUT", quantity: 1, unitPriceCents: 500 }] },
+    { id: "payment-crashes", label: "Payment crashes (dead letter)", faults: { crash: "payment" }, items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1999 }] },
   ];
   const TERMINAL = new Set(["completed", "failed", "cancelled"]);
   const FEED_MAX = 60;
@@ -252,6 +253,125 @@
     };
   }
 
+  // ---- dead-letter queues ----
+  // Counts are polled (a few cheap broker calls); the selected queue's
+  // messages are re-read whenever its count changes or after an action.
+  let dlqSelected = null;
+  let dlqCounts = {};
+  let dlqTimer = null;
+
+  async function loadDeadLetters() {
+    let body;
+    try {
+      body = await api("/dead-letters");
+    } catch (e) {
+      $("t-dead").textContent = "-";
+      return;
+    }
+    $("t-dead").textContent = body.total;
+    const changed = body.queues.some((q) => dlqCounts[q.queue] !== q.count);
+    dlqCounts = Object.fromEntries(body.queues.map((q) => [q.queue, q.count]));
+    if (!dlqSelected) {
+      const firstWithMessages = body.queues.find((q) => q.count > 0);
+      if (firstWithMessages) dlqSelected = firstWithMessages.queue;
+    }
+    $("dlq-queues").replaceChildren(
+      ...body.queues.map((q) => {
+        const b = el("button", {
+          cls: (q.count > 0 ? "has " : "") + (q.queue === dlqSelected ? "sel" : ""),
+          text: q.queue + ".dead: " + (q.count === null ? "n/a" : q.count),
+          title: q.count === null ? "queue not created yet (service never started)" : "show messages",
+        });
+        b.addEventListener("click", () => {
+          dlqSelected = q.queue;
+          loadDeadLetters();
+          loadDeadLetterList();
+        });
+        return b;
+      })
+    );
+    if (changed) loadDeadLetterList();
+  }
+
+  async function loadDeadLetterList() {
+    const list = $("dlq-list");
+    if (!dlqSelected) return;
+    const queue = dlqSelected;
+    let body;
+    try {
+      body = await api("/dead-letters/" + encodeURIComponent(queue) + "?limit=20");
+    } catch (e) {
+      list.replaceChildren(el("p", { cls: "empty", text: "Could not read " + queue + ".dead: " + e.message }));
+      return;
+    }
+    if (dlqSelected !== queue) return;
+    if (body.messages.length === 0) {
+      list.replaceChildren(el("p", { cls: "empty", text: queue + ".dead is empty." }));
+      return;
+    }
+    const replayAll = el("button", { text: "Replay all " + body.count + " to " + queue });
+    replayAll.addEventListener("click", () => dlqAction(queue, "replay", { all: true }, replayAll));
+    const head = el("div", { cls: "dlq-head" }, [
+      el("span", { cls: "muted", text: "Showing " + body.messages.length + " of " + body.count + " in " + queue + ".dead, oldest first" }),
+      replayAll,
+    ]);
+    list.replaceChildren(
+      head,
+      ...body.messages.map((m) => {
+        const replay = el("button", { text: "Replay" });
+        replay.addEventListener("click", () => dlqAction(queue, "replay", { messageIds: [m.messageId] }, replay));
+        const discard = el("button", { cls: "danger", text: "Discard" });
+        discard.addEventListener("click", () => {
+          if (window.confirm("Discard this message for good? It will not be processed.")) {
+            dlqAction(queue, "discard", { messageIds: [m.messageId] }, discard);
+          }
+        });
+        const order = el("span", { cls: "meta", text: m.orderId ? "order " + short(m.orderId) : "no order id", title: m.orderId || "" });
+        if (m.orderId) {
+          order.style.cursor = "pointer";
+          order.addEventListener("click", () => select(m.orderId));
+        }
+        return el("div", { cls: "dlq-item" }, [
+          el("div", { cls: "row" }, [
+            el("span", { cls: "ev", text: m.eventName || m.routingKey }),
+            order,
+            el("span", { cls: "meta", text: m.attempts + " attempts" + (m.replayCount ? ", replayed " + m.replayCount + "x before" : "") }),
+            el("span", { cls: "meta", text: m.deadAt ? "parked " + ago(m.deadAt) : "" }),
+          ]),
+          el("span", { cls: "reason", text: m.reason }),
+          el("details", {}, [el("summary", { text: "Message body (" + m.sizeBytes + " bytes)" }), el("pre", { text: m.body })]),
+          el("div", { cls: "actions" }, [replay, discard]),
+        ]);
+      })
+    );
+  }
+
+  async function dlqAction(queue, action, selection, btn) {
+    btn.disabled = true;
+    try {
+      const r = await api("/dead-letters/" + encodeURIComponent(queue) + "/" + action, {
+        method: "POST",
+        body: JSON.stringify(selection),
+      });
+      const n = action === "replay" ? r.replayed.length : r.discarded.length;
+      $("dlq-msg").textContent =
+        (action === "replay" ? "Replayed " : "Discarded ") + n + " message(s)" + (action === "replay" ? " to " + queue + "." : " from " + queue + ".dead.");
+    } catch (e) {
+      $("dlq-msg").textContent = action + " failed: " + e.message;
+      btn.disabled = false;
+    }
+    await loadDeadLetters();
+    await loadDeadLetterList();
+  }
+
+  function startDeadLetterPolling() {
+    if (dlqTimer) return;
+    loadDeadLetters();
+    dlqTimer = setInterval(() => {
+      if (!document.hidden) loadDeadLetters();
+    }, 3000);
+  }
+
   // ---- scenario launcher ----
   function buildLauncher() {
     const wrap = $("scenarios");
@@ -304,6 +424,7 @@
     }
     await Promise.all([loadOrders().catch(() => {}), loadStats()]);
     connect(cursor);
+    startDeadLetterPolling();
     setInterval(() => renderOrders(), 15000); // refresh the "placed ... ago" column
   }
 

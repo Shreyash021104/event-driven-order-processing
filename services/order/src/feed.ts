@@ -78,7 +78,7 @@ export interface TimelineStep {
   at: string;
   sincePlacedMs: number; // time since the first entry (order placed)
   sincePreviousMs: number; // time since the entry before it
-  kind: "forward" | "failure" | "compensation" | "ignored";
+  kind: "forward" | "failure" | "compensation" | "ignored" | "operator";
 }
 
 /**
@@ -86,6 +86,7 @@ export interface TimelineStep {
  * timeline without re-implementing the saga's rules in the browser.
  */
 export function classifyStep(event: string, note: string | null): TimelineStep["kind"] {
+  if (event.startsWith("dead_letter.")) return "operator";
   if (note && note.startsWith("late ")) return "ignored";
   if (event === "saga.timeout" || event === "order.cancelled") return "compensation";
   if (event.endsWith(".failed")) {

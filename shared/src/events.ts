@@ -38,6 +38,11 @@ export interface Faults {
   // never answers (no success, no failure). Used to demo and test saga step
   // deadlines, which are the only thing that can rescue such an order.
   stall?: StallableStep;
+  // Simulate a BUG in the named service: its handler throws on every
+  // delivery until the message is dead-lettered, and succeeds once an
+  // operator replays it (standing in for "we deployed the fix, now replay").
+  // Used to demo and test dead-letter inspection and replay.
+  crash?: StallableStep;
 }
 
 export type StallableStep = "inventory" | "payment" | "shipping";

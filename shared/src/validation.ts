@@ -103,7 +103,14 @@ export function validateOrderRequest(body: unknown): ValidationResult {
           cleanFaults.stall = f.stall as StallableStep;
         }
       }
-      const unknown = Object.keys(f).filter((k) => !["payment", "shipping", "stall"].includes(k));
+      if (f.crash !== undefined) {
+        if (!STALL_STEPS.includes(f.crash as StallableStep)) {
+          errors.push(`faults.crash must be one of: ${STALL_STEPS.join(", ")}`);
+        } else {
+          cleanFaults.crash = f.crash as StallableStep;
+        }
+      }
+      const unknown = Object.keys(f).filter((k) => !["payment", "shipping", "stall", "crash"].includes(k));
       if (unknown.length) errors.push(`faults has unknown keys: ${unknown.join(", ")}`);
     }
   }

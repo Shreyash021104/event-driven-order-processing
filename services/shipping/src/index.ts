@@ -9,6 +9,7 @@ import {
   subscribe,
   withEventSpan,
   withIdempotency,
+  type Delivery,
   type Event,
   type Faults,
 } from "@shared/core";
@@ -32,7 +33,7 @@ ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}
 `;
 
-async function handle(event: Event): Promise<void> {
+async function handle(event: Event, delivery: Delivery): Promise<void> {
   await withEventSpan(`shipping ${event.name}`, event, async () => {
     await withIdempotency(pool, CONSUMER, event, async (client) => {
       if (event.name === "shipping.cancel") {
@@ -54,6 +55,11 @@ async function handle(event: Event): Promise<void> {
       if (event.name !== "payment.completed") return;
       const { faults } = event.payload as { faults?: Faults };
 
+      if (faults?.crash === "shipping" && !delivery.replayed) {
+        // Demo/test fault: a bug. Fails every attempt, so the message is
+        // retried and then parked in the dead-letter queue; a replay succeeds.
+        throw new Error("simulated bug in the shipping handler (fault injection)");
+      }
       if (faults?.stall === "shipping") {
         // Demo/test fault: a carrier API that never answers.
         console.log(`[shipping] stalling on order ${event.orderId} (fault injection)`);

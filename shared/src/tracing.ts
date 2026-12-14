@@ -1,12 +1,13 @@
 import { trace, context, SpanKind, type Span, TraceFlags } from "@opentelemetry/api";
-import { Resource } from "@opentelemetry/resources";
+import { resourceFromAttributes } from "@opentelemetry/resources";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import {
-  BasicTracerProvider,
   BatchSpanProcessor,
   ConsoleSpanExporter,
   SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+  TracerProvider,
+  type SpanProcessor,
+} from "@opentelemetry/sdk-trace";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { env } from "./env.js";
@@ -21,17 +22,21 @@ export function initTracing(name: string): void {
   //   TRACE_CONSOLE=true       -> print spans to stdout (inspect without Jaeger)
   //   neither                  -> no span export (quiet; spans still propagate
   //                               across services so the plumbing is exercised)
-  const processors = [];
+  const processors: SpanProcessor[] = [];
   if (env.otlpEndpoint) {
     processors.push(
-      new BatchSpanProcessor(new OTLPTraceExporter({ url: `${env.otlpEndpoint}/v1/traces` }))
+      new BatchSpanProcessor({ exporter: new OTLPTraceExporter({ url: `${env.otlpEndpoint}/v1/traces` }) })
     );
   } else if (process.env.TRACE_CONSOLE === "true") {
-    processors.push(new SimpleSpanProcessor(new ConsoleSpanExporter()));
+    processors.push(new SimpleSpanProcessor({ exporter: new ConsoleSpanExporter() }));
   }
 
-  const provider = new BasicTracerProvider({
-    resource: new Resource({ [ATTR_SERVICE_NAME]: name }),
+  // OpenTelemetry JS 3.x: the SDK lives in @opentelemetry/sdk-trace (the old
+  // sdk-trace-base is deprecated), resources are built with
+  // resourceFromAttributes(), and the provider no longer has register(), so
+  // the global tracer provider and context manager are set explicitly.
+  const provider = new TracerProvider({
+    resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: name }),
     spanProcessors: processors,
   });
   // The context manager is what makes context.with()/getActiveSpan() actually
@@ -39,9 +44,8 @@ export function initTracing(name: string): void {
   // at enqueue time, so no trace context rides on the event and every service
   // starts a fresh root trace — the whole order fragments into disconnected
   // traces instead of one. (Learned this the hard way; see the README.)
-  provider.register({
-    contextManager: new AsyncLocalStorageContextManager().enable(),
-  });
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(provider);
 }
 
 export function getTracer() {

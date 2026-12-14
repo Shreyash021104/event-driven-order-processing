@@ -9,6 +9,7 @@ import {
   subscribe,
   withEventSpan,
   withIdempotency,
+  type Delivery,
   type Event,
   type Faults,
 } from "@shared/core";
@@ -37,7 +38,7 @@ function chargeSucceeds(faults?: { payment?: boolean }): boolean {
   return !env.failPayment && !faults?.payment;
 }
 
-async function handle(event: Event): Promise<void> {
+async function handle(event: Event, delivery: Delivery): Promise<void> {
   await withEventSpan(`payment ${event.name}`, event, async () => {
     await withIdempotency(pool, CONSUMER, event, async (client) => {
       if (event.name === "stock.reserved") {
@@ -47,6 +48,11 @@ async function handle(event: Event): Promise<void> {
           amountCents: number;
           faults?: Faults;
         };
+        if (faults?.crash === "payment" && !delivery.replayed) {
+          // Demo/test fault: a bug. Fails every attempt, so the message is
+          // retried and then parked in the dead-letter queue; a replay succeeds.
+          throw new Error("simulated bug in the payment handler (fault injection)");
+        }
         if (faults?.stall === "payment") {
           // Demo/test fault: a hung payment provider. Answer nothing.
           console.log(`[payment] stalling on order ${event.orderId} (fault injection)`);

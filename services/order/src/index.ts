@@ -1,5 +1,9 @@
 import express from "express";
 import {
+  DeadLetterOps,
+  MAX_SCAN,
+  SERVICE_QUEUES,
+  isServiceQueue,
   createPool,
   enqueue,
   env,
@@ -24,9 +28,10 @@ const STATUSES = ["pending", "stock_reserved", "paid", "completed", "failed", "c
 
 initTracing("order-service");
 const pool = createPool(process.env.DATABASE_URL);
-// The dashboard is a demo and operator tool: it shows customer emails and can
-// place and cancel orders. On by default for local use; set
-// DASHBOARD_ENABLED=false wherever the order service is reachable by strangers.
+// The dashboard is a demo and operator tool: it shows customer emails, can
+// place and cancel orders, and can replay or discard dead letters. On by
+// default for local use; set DASHBOARD_ENABLED=false wherever the order
+// service is reachable by strangers (this also turns off /dead-letters).
 const dashboardEnabled = process.env.DASHBOARD_ENABLED !== "false";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 
@@ -78,6 +83,120 @@ async function main() {
       },
       express.static(PUBLIC_DIR, { index: "dashboard.html", fallthrough: false })
     );
+  }
+
+  // --- Dead-letter queues ---------------------------------------------------
+  // Messages a service failed MAX_ATTEMPTS times wait in <queue>.dead. These
+  // endpoints show how many, what they are and why they failed, and let an
+  // operator replay them (after fixing the cause) or discard them.
+  if (dashboardEnabled) {
+    const deadLetters = new DeadLetterOps();
+    // Record operator actions in each affected order's saga log, so the
+    // timeline and live feed show that a message was replayed or discarded.
+    // Messages for orders this service does not know about are skipped.
+    const logOperatorAction = async (
+      action: "replayed" | "discarded",
+      queue: string,
+      messages: Array<{ eventName: string | null; orderId: string | null }>
+    ) => {
+      for (const m of messages) {
+        if (!m.orderId || !isUuid(m.orderId)) continue;
+        await pool
+          .query(
+            `INSERT INTO saga_log (order_id, event_name, note)
+             SELECT id, $2, $3 FROM orders WHERE id = $1`,
+            [
+              m.orderId,
+              `dead_letter.${action}`,
+              action === "replayed"
+                ? `${m.eventName ?? "message"} replayed to ${queue} by an operator`
+                : `${m.eventName ?? "message"} discarded from ${queue}.dead by an operator`,
+            ]
+          )
+          .catch((err) => console.error("[order] could not log dead-letter action:", err));
+      }
+    };
+    const unknownQueue = (res: express.Response) =>
+      res.status(404).json({ error: `unknown queue; expected one of: ${SERVICE_QUEUES.join(", ")}` });
+
+    app.get("/dead-letters", async (_req, res) => {
+      try {
+        const queues = await deadLetters.summary();
+        res.json({ queues, total: queues.reduce((n, q) => n + (q.count ?? 0), 0) });
+      } catch (err) {
+        console.error("[order] dead-letter summary failed:", err);
+        res.status(503).json({ error: "message broker unavailable" });
+      }
+    });
+
+    app.get("/dead-letters/:queue", async (req, res) => {
+      if (!isServiceQueue(req.params.queue)) return void unknownQueue(res);
+      const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        res.status(400).json({ error: "limit must be an integer from 1 to 100" });
+        return;
+      }
+      try {
+        res.json({ queue: req.params.queue, ...(await deadLetters.peek(req.params.queue, limit)) });
+      } catch (err) {
+        console.error("[order] dead-letter peek failed:", err);
+        res.status(503).json({ error: "message broker unavailable" });
+      }
+    });
+
+    // Body: { "messageIds": ["<id>", ...] } or { "all": true } (replay only).
+    const parseSelection = (body: unknown, allowAll: boolean): string[] | "all" | string => {
+      const b = (body ?? {}) as Record<string, unknown>;
+      if (allowAll && b.all === true && b.messageIds === undefined) return "all";
+      const ids = b.messageIds;
+      if (
+        !Array.isArray(ids) ||
+        ids.length < 1 ||
+        ids.length > 100 ||
+        !ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 100)
+      ) {
+        return allowAll
+          ? 'send {"messageIds": [1 to 100 message ids]} or {"all": true}'
+          : 'send {"messageIds": [1 to 100 message ids]}';
+      }
+      return ids as string[];
+    };
+
+    app.post("/dead-letters/:queue/replay", async (req, res) => {
+      if (!isServiceQueue(req.params.queue)) return void unknownQueue(res);
+      const sel = parseSelection(req.body, true);
+      if (typeof sel === "string" && sel !== "all") {
+        res.status(400).json({ error: sel });
+        return;
+      }
+      try {
+        const result = await deadLetters.replay(req.params.queue, sel);
+        console.log(`[order] replayed ${result.replayed.length} dead letter(s) to ${req.params.queue}`);
+        await logOperatorAction("replayed", req.params.queue, result.messages);
+        res.json({ queue: req.params.queue, ...result, maxPerRequest: MAX_SCAN });
+      } catch (err) {
+        console.error("[order] dead-letter replay failed:", err);
+        res.status(503).json({ error: "replay failed; nothing was removed from the dead-letter queue" });
+      }
+    });
+
+    app.post("/dead-letters/:queue/discard", async (req, res) => {
+      if (!isServiceQueue(req.params.queue)) return void unknownQueue(res);
+      const sel = parseSelection(req.body, false);
+      if (typeof sel === "string") {
+        res.status(400).json({ error: sel });
+        return;
+      }
+      try {
+        const result = await deadLetters.discard(req.params.queue, sel);
+        console.log(`[order] discarded ${result.discarded.length} dead letter(s) from ${req.params.queue}`);
+        await logOperatorAction("discarded", req.params.queue, result.messages);
+        res.json({ queue: req.params.queue, ...result });
+      } catch (err) {
+        console.error("[order] dead-letter discard failed:", err);
+        res.status(503).json({ error: "message broker unavailable" });
+      }
+    });
   }
 
   // Saga transitions as a pollable JSON feed: GET /events?after=<id>&limit=<n>,

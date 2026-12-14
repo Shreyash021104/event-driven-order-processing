@@ -8,6 +8,7 @@ import {
   subscribe,
   withEventSpan,
   withIdempotency,
+  type Delivery,
   type Event,
   type Faults,
   type OrderLine,
@@ -78,7 +79,7 @@ async function reserve(client: pg.PoolClient, orderId: string, lines: OrderLine[
   return "reserved";
 }
 
-async function handle(event: Event): Promise<void> {
+async function handle(event: Event, delivery: Delivery): Promise<void> {
   await withEventSpan(`inventory ${event.name}`, event, async () => {
     await withIdempotency(pool, CONSUMER, event, async (client) => {
       if (event.name === "order.created") {
@@ -87,6 +88,11 @@ async function handle(event: Event): Promise<void> {
           totalCents: number;
           faults?: Faults;
         };
+        if (faults?.crash === "inventory" && !delivery.replayed) {
+          // Demo/test fault: a bug. Fails every attempt, so the message is
+          // retried and then parked in the dead-letter queue; a replay succeeds.
+          throw new Error("simulated bug in the inventory handler (fault injection)");
+        }
         if (faults?.stall === "inventory") {
           // Demo/test fault: behave like a hung service. Consume the event
           // and answer nothing; only the saga deadline can rescue the order.
