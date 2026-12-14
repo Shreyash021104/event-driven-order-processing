@@ -6,3 +6,4 @@ export * from "./idempotency.js";
 export * from "./outbox.js";
 export * from "./tracing.js";
 export * from "./validation.js";
+export * from "./deadletters.js";

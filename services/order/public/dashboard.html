@@ -24,6 +24,7 @@
     <div class="tile"><span class="k">p50 / p95 to complete</span><span class="v" id="t-latency">-</span></div>
     <div class="tile"><span class="k">Compensations</span><span class="v" id="t-comp">-</span></div>
     <div class="tile"><span class="k">Timeouts</span><span class="v" id="t-timeouts">-</span></div>
+    <div class="tile"><span class="k">Dead letters</span><span class="v" id="t-dead">-</span></div>
   </section>
 
   <section class="launch" aria-label="Place a demo order">
@@ -63,6 +64,15 @@
       </div>
     </section>
 
+    <section class="panel wide" aria-label="Dead-letter queues" id="dlq-panel">
+      <h2>Dead letters <span class="muted">(messages a service failed 5 times)</span></h2>
+      <div class="dlq-queues" id="dlq-queues"></div>
+      <div id="dlq-list" class="dlq-list">
+        <p class="empty">Nothing has failed. Try the "Payment crashes" scenario: the message is retried, parked here, and can be replayed once the bug is "fixed".</p>
+      </div>
+      <p class="hint" id="dlq-msg" aria-live="polite"></p>
+    </section>
+
     <section class="panel feed-panel" aria-label="Live event feed">
       <h2>Live feed</h2>
       <ol id="feed" class="feed"></ol>
@@ -70,7 +80,7 @@
   </main>
 
   <footer class="foot">
-    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code>
+    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code>
   </footer>
 </body>
 </html>

@@ -77,7 +77,7 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .hint { margin: 8px 0 0; min-height: 1.4em; color: var(--muted); font-size: 13px; }
 
 .grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; }
-.feed-panel { grid-column: 1 / -1; }
+.feed-panel, .wide { grid-column: 1 / -1; }
 @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
 .filter { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 13px; }
@@ -111,6 +111,7 @@ td.num { font-variant-numeric: tabular-nums; }
 .timeline li.k-failure::before { background: var(--bad); }
 .timeline li.k-compensation::before { background: var(--warn); }
 .timeline li.k-ignored::before { background: var(--muted); }
+.timeline li.k-operator::before { background: var(--accent); border-radius: 2px; }
 .timeline .ev { font-family: var(--mono); font-size: 12px; font-weight: 600; }
 .timeline .t { color: var(--muted); font-size: 12px; margin-left: 6px; font-variant-numeric: tabular-nums; }
 .timeline .note { display: block; overflow-wrap: anywhere; }
@@ -126,3 +127,16 @@ td.num { font-variant-numeric: tabular-nums; }
   .feed .oid, .feed .note { grid-column: 2; }
 }
 .foot { margin-top: 20px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.dlq-queues { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.dlq-queues button { font-family: var(--mono); font-size: 12px; }
+.dlq-queues button.has { border-color: var(--bad); color: var(--bad); }
+.dlq-queues button.sel { background: var(--info-bg); }
+.dlq-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.dlq-item { border: 1px solid var(--line); border-left: 3px solid var(--bad); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; }
+.dlq-item .row { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.dlq-item .ev { font-family: var(--mono); font-weight: 600; font-size: 12px; }
+.dlq-item .meta { color: var(--muted); font-size: 12px; }
+.dlq-item .reason { display: block; margin: 4px 0; color: var(--bad); overflow-wrap: anywhere; }
+.dlq-item details { margin-top: 4px; }
+.dlq-item pre { margin: 4px 0 0; padding: 8px; background: var(--bg); border-radius: 6px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; }
