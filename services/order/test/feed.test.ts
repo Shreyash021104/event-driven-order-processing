@@ -91,3 +91,8 @@ test("parseWindowHours defaults to 24 and bounds the window", () => {
   assert.equal(parseWindowHours("720"), 720);
   for (const bad of ["0", "721", "-5", "2.5", "abc", ["3"]]) assert.equal(parseWindowHours(bad), null);
 });
+
+test("classifyStep marks dead-letter operator actions", () => {
+  assert.equal(classifyStep("dead_letter.replayed", "stock.reserved replayed to payment by an operator"), "operator");
+  assert.equal(classifyStep("dead_letter.discarded", "x"), "operator");
+});

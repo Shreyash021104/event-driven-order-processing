@@ -18,6 +18,10 @@
 //  12. Live dashboard     — the SSE feed pushes a saga as it runs, resumes
 //                           from Last-Event-ID, /stats and timelines agree,
 //                           and /dashboard/ is served with a strict CSP
+//  13. Dead letters       — a crashing handler parks the message in ITS OWN
+//                           dead-letter queue only; it can be inspected,
+//                           replayed (processed exactly once) or discarded,
+//                           and a replay after the saga gave up is refused
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -26,12 +30,37 @@
 // Usage: npm run test:saga
 
 import { connect as pgConnect } from "./_pg.js";
-import { connect as busConnect, publishEvent, makeEvent, closeBus } from "@shared/core";
+import { connect as busConnect, publishEvent, makeEvent, closeBus, EXCHANGE } from "@shared/core";
 
 const ORDER_URL = process.env.ORDER_URL ?? "http://localhost:4000";
 const STEP_TIMEOUT_MS = Number(process.env.SAGA_STEP_TIMEOUT_MS ?? 30000);
 const TERMINAL = ["completed", "failed", "cancelled"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function json(path: string, init?: RequestInit): Promise<{ status: number; body: any }> {
+  const res = await fetch(`${ORDER_URL}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+async function deadCount(queue: string): Promise<number> {
+  const { body } = await json("/dead-letters");
+  return body.queues.find((q: any) => q.queue === queue).count;
+}
+
+/** Wait until a message with this id is parked in <queue>.dead; returns its description. */
+async function waitForDeadLetter(queue: string, messageId: string, timeoutMs = 15000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const { body } = await json(`/dead-letters/${queue}?limit=100`);
+    const hit = body?.messages?.find((m: any) => m.messageId === messageId);
+    if (hit) return hit;
+    await sleep(250);
+  }
+  throw new Error(`message ${messageId} never reached ${queue}.dead`);
+}
 
 async function placeOrder(body: unknown): Promise<string> {
   const res = await fetch(`${ORDER_URL}/orders`, {
@@ -363,6 +392,98 @@ async function main() {
   check("dashboard is served", dash.status === 200 && (await dash.text()).includes("Saga dashboard"));
   check("dashboard has a strict CSP (no inline script)", csp.includes("script-src 'self'") && !csp.includes("unsafe-inline"));
   check("dashboard script is served", (await fetch(`${ORDER_URL}/dashboard/dashboard.js`)).status === 200);
+
+  // --- 13. Dead letters: park, inspect, replay, discard ---
+  console.log("\n[13] Dead-letter queues (crash, inspect, replay, discard)");
+  const sagaDeadBefore = await deadCount("order-saga");
+
+  // a) A bug in inventory (for an event with no order row, so no deadline
+  //    interferes): retried, then parked in inventory.dead. Stock untouched.
+  const before13 = await stock("GADGET");
+  const crashEvt = makeEvent("order.created", crypto.randomUUID(), {
+    items: [{ sku: "GADGET", quantity: 2, unitPriceCents: 1000 }],
+    customerEmail: "dlq@example.com",
+    totalCents: 2000,
+    faults: { crash: "inventory" },
+  });
+  publishEvent(crashEvt);
+  const parked = await waitForDeadLetter("inventory", crashEvt.id);
+  check("crashing message is parked in inventory.dead", parked.eventName === "order.created" && parked.orderId === crashEvt.orderId);
+  check("dead letter says why it failed", /simulated bug in the inventory handler/.test(parked.reason), parked.reason);
+  check("dead letter shows it was tried 5 times", parked.attempts === 5, `got ${parked.attempts}`);
+  check("a parked message has no effect yet", (await stock("GADGET")) === before13);
+
+  const replay = await json("/dead-letters/inventory/replay", {
+    method: "POST",
+    body: JSON.stringify({ messageIds: [crashEvt.id] }),
+  });
+  check("replay accepted", replay.status === 200 && replay.body.replayed.includes(crashEvt.id), JSON.stringify(replay.body));
+  await sleep(1500);
+  check("replayed message is processed (stock reserved once)", (await stock("GADGET")) === before13 - 2, `got ${await stock("GADGET")}, expected ${before13 - 2}`);
+  const after = await json("/dead-letters/inventory?limit=100");
+  check("replayed message left the dead-letter queue", !after.body.messages.some((m: any) => m.messageId === crashEvt.id));
+  const again = await json("/dead-letters/inventory/replay", { method: "POST", body: JSON.stringify({ messageIds: [crashEvt.id] }) });
+  check("replaying it again reports it as not found", again.body.notFound.includes(crashEvt.id) && again.body.replayed.length === 0);
+
+  // b) A real order whose payment handler crashes: the failure lands ONLY in
+  //    payment.dead (not in order-saga.dead, which also listens to
+  //    stock.reserved), the saga deadline fails the order, and a late replay
+  //    is refused by payment's tombstone, so the customer is never charged.
+  const o13 = await placeOrder({
+    customerEmail: "crash@example.com",
+    items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 1500 }],
+    faults: { crash: "payment" },
+  });
+  const parkedPayment = await (async () => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 15000) {
+      const { body } = await json("/dead-letters/payment?limit=100");
+      const m = body.messages.find((x: any) => x.orderId === o13);
+      if (m) return m;
+      await sleep(250);
+    }
+    return null;
+  })();
+  check("payment's failure is parked in payment.dead", parkedPayment?.eventName === "stock.reserved");
+  check("and NOT copied into order-saga.dead", (await deadCount("order-saga")) === sagaDeadBefore, `order-saga.dead went from ${sagaDeadBefore} to ${await deadCount("order-saga")}`);
+  check("saga deadline fails the order meanwhile", (await waitForStatus(o13, STEP_TIMEOUT_MS + 15000)) === "failed");
+  await sleep(1000);
+  const lateReplay = await json("/dead-letters/payment/replay", { method: "POST", body: JSON.stringify({ messageIds: [parkedPayment?.messageId] }) });
+  check("late replay accepted by the API", lateReplay.status === 200 && lateReplay.body.replayed.length === 1);
+  await sleep(1500);
+  const pay13 = await payment.query("SELECT status FROM payments WHERE order_id=$1", [o13]);
+  check("payment refuses to charge an order the saga gave up on", pay13.rows[0]?.status === "cancelled", `got ${pay13.rows[0]?.status}`);
+  const d13 = await getOrder(o13);
+  check("order stays failed", d13.order.status === "failed");
+  const tl13 = (d13 as any).timeline as Array<{ event: string; kind: string }>;
+  check("timeline records the operator's replay", tl13.some((t) => t.event === "dead_letter.replayed" && t.kind === "operator"));
+
+  // c) Discard: an unparseable message and another crashing one are dropped for good.
+  const ch = await busConnect();
+  ch.publish(EXCHANGE, "inventory.release", Buffer.from("{this is not json"), { messageId: "garbage-" + crypto.randomUUID() });
+  const junk = await (async () => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000) {
+      const { body } = await json("/dead-letters/inventory?limit=100");
+      const m = body.messages.find((x: any) => x.messageId.startsWith("garbage-"));
+      if (m) return m;
+      await sleep(250);
+    }
+    return null;
+  })();
+  check("unparseable message is parked straight away", junk !== null && /^unparseable message/.test(junk.reason) && junk.attempts === 1);
+  check("its body is returned as text", junk?.body === "{this is not json" && junk?.event === null);
+  const disc = await json("/dead-letters/inventory/discard", { method: "POST", body: JSON.stringify({ messageIds: [junk?.messageId] }) });
+  check("discard removes it", disc.status === 200 && disc.body.discarded.includes(junk?.messageId));
+  const afterDiscard = await json("/dead-letters/inventory?limit=100");
+  check("discarded message is gone", !afterDiscard.body.messages.some((m: any) => m.messageId === junk?.messageId));
+
+  // d) Input rules
+  check("unknown queue is a 404", (await json("/dead-letters/amq.rabbitmq.log")).status === 404);
+  check("replay into an unknown queue is a 404", (await json("/dead-letters/nope/replay", { method: "POST", body: "{}" })).status === 404);
+  check("replay without ids is a 400", (await json("/dead-letters/payment/replay", { method: "POST", body: "{}" })).status === 400);
+  check("discard does not accept all=true", (await json("/dead-letters/payment/discard", { method: "POST", body: JSON.stringify({ all: true }) })).status === 400);
+  check("bad limit is a 400", (await json("/dead-letters/payment?limit=0")).status === 400);
 
   await inventory.end();
   await payment.end();
