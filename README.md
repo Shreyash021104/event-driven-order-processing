@@ -41,12 +41,46 @@ default for local use; set `DASHBOARD_ENABLED=false` anywhere strangers can reac
 order service. It is served with a strict Content-Security-Policy (no inline script)
 and renders all data as text, so a hostile cancel reason cannot run as code.
 
+## When a message keeps failing: dead letters you can replay
+
+A message a service fails five times in a row is parked in that service's own
+dead-letter queue instead of being retried forever or dropped. The dashboard (and
+`GET /dead-letters`) shows how many are waiting in each queue, which event and order
+each one belongs to, **why** it failed and how many attempts it took. Once you have
+fixed the cause, **Replay** sends it back to the service that failed it with a fresh
+retry budget; **Discard** drops it for good. Each replay or discard is written into
+the order's saga timeline.
+
+<p align="center">
+  <img src="docs/dead-letters.png" alt="Saga dashboard with the Dead letters panel: payment.dead holds one stock.reserved message for the selected order, failed after 5 attempts with the reason 'simulated bug in the payment handler', with Replay and Discard buttons" width="100%" />
+  <br>
+  <em>Real screenshot: the "Payment crashes" scenario parked its message in <code>payment.dead</code>. Clicking Replay completed the order.</em>
+</p>
+
+Try it: click **Payment crashes (dead letter)**, wait about 2 seconds for the five
+attempts, then click **Replay**. With the default 30s step deadline the order then
+completes. If you wait past the deadline instead, the saga fails the order and
+compensates first, and the replayed charge is refused by payment's tombstone, so a
+late replay can never charge a customer for a failed order.
+
+Two bugs this fixed (both covered by tests now): retries used to be republished to the
+topic exchange, so every service subscribed to that event got the retry too; and the
+shared dead-letter exchange routed by event name, so one service's poison message was
+copied into every subscriber's dead-letter queue (RabbitMQ dead-letters "with the same
+routing keys they were originally published with",
+[docs](https://www.rabbitmq.com/docs/dlx)). Retries and dead letters now go straight
+to one queue. Inspection uses `basic.get` without acking and then puts the messages
+back, the same thing the RabbitMQ management UI's "Get messages" does; a replay acks
+the dead copy only after the broker confirms the replayed copy, so a crash can
+duplicate a message (consumers are idempotent) but never lose one.
+
 ## How this compares
 
 | Alternative | What you get there | What this repo adds |
 |---|---|---|
 | [Temporal](https://docs.temporal.io/web-ui) | A durable workflow engine with a Web UI that shows each workflow's event history as a timeline | The same "what happened to this order?" view, built from Postgres and RabbitMQ alone, in code you can read end to end |
 | [Eventuate Tram Sagas](https://github.com/eventuate-tram/eventuate-tram-sagas) | Saga orchestration framework for Java | Node.js and TypeScript, no framework to adopt |
+| [ServiceControl / ServicePulse for MassTransit](https://docs.particular.net/servicecontrol/masstransit/) | Error queue and dead-letter monitoring for MassTransit, with retries triggered from a dashboard | Dead-letter inspect, replay and discard built into the app, no extra platform to run |
 | [Saga Bus](https://d-e-a-n-f.github.io/saga-bus/docs) | A saga orchestration library for TypeScript | A tested transactional outbox, step deadlines and a live dashboard, as a reference app rather than a library |
 
 ## The problem this is built around
@@ -176,7 +210,9 @@ context manager*. Without an `AsyncLocalStorageContextManager`, `context.with()`
 `getActiveSpan()` silently don't propagate the active span across `await` boundaries —
 so at the moment an event was enqueued, there was no "active span" to attach, no trace
 context rode on the event, and every downstream service started a fresh root trace.
-Registering the context manager (`shared/src/tracing.ts`) fixed it: all spans for an
+Registering the context manager (`shared/src/tracing.ts`) fixed it (since the
+OpenTelemetry JS SDK 3.0 upgrade it is set with `context.setGlobalContextManager()`,
+because the provider's `register()` is gone; a unit test now guards it): all spans for an
 order now share one trace id. This is a genuinely easy mistake to make and a very
 common real-world OTel pitfall — worth being able to explain.
 
@@ -185,9 +221,10 @@ common real-world OTel pitfall — worth being able to explain.
 A handler that throws shouldn't drop the message (lost work) or retry forever (poison
 message blocks the queue). The bus (`shared/src/bus.ts`) republishes a failed message
 with an incremented attempt count and exponential backoff, up to a max; past that, it
-dead-letters the message to a `.dead` queue for inspection. So transient failures
-recover automatically, and a genuinely-broken message gets quarantined instead of
-wedging the consumer.
+parks the message in that service's own `.dead` queue with the reason and attempt
+count. So transient failures recover automatically, and a genuinely-broken message
+gets quarantined instead of wedging the consumer, where an operator can replay or
+discard it (see "dead letters you can replay" above).
 
 ### 5. Deadlines, cancellation and late answers: when "unknown" is the honest state
 
@@ -229,13 +266,17 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | Method and path | What it does |
 |---|---|
 | `POST /orders` | Place an order. Body: `customerEmail`, `items[]` of `{sku, quantity, unitPriceCents}`, optional `faults`. Returns `201` with `id`, `totalCents`, `deadlineAt`; `400` with a `details` list naming every invalid field. |
-| `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at`, the full saga log, and a `timeline` with time since placed, time per step and each step's kind (`forward`, `failure`, `compensation`, `ignored`). |
+| `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at`, the full saga log, and a `timeline` with time since placed, time per step and each step's kind (`forward`, `failure`, `compensation`, `ignored`, `operator`). |
 | `GET /orders?status=failed` | Latest 50 orders, optionally filtered by `pending`, `stock_reserved`, `paid`, `completed`, `failed` or `cancelled`. |
 | `POST /orders/:id/cancel` | Cancel an in-flight order (optional `reason`). `202` with `previousStatus`; `409` if it already completed, failed or was cancelled; `404` if unknown. |
 | `GET /events/stream` | Every saga transition, pushed live as Server-Sent Events (`event: saga`, `id` = saga log id). Resumes from `Last-Event-ID` or `?after=<id>`. At most `FEED_MAX_CLIENTS` (100) open streams, then `503`. |
 | `GET /events?after=<id>&limit=<n>` | The same feed as JSON pages; `next` is the cursor for the following call. `?latest=<n>` returns the newest n. |
 | `GET /stats?hours=24` | Saga health for orders placed in the window: counts per status, completion time p50/p95/max, failures per step, compensations, timeouts and late answers ignored. |
-| `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). Off with `DASHBOARD_ENABLED=false`. |
+| `GET /dead-letters` | Messages waiting in each service's dead-letter queue (`order-saga`, `inventory`, `payment`, `shipping`, `notification`). |
+| `GET /dead-letters/:queue?limit=20` | Up to 100 parked messages, oldest first: `messageId`, event, order, reason, attempts, when it was parked, replay count and the body as text. Messages stay in the queue. |
+| `POST /dead-letters/:queue/replay` | Body `{"messageIds": [...]}` or `{"all": true}` (up to 500). Sends them back to that service with a fresh retry budget; returns `replayed` and `notFound`. |
+| `POST /dead-letters/:queue/discard` | Body `{"messageIds": [...]}`. Drops them for good. |
+| `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). `DASHBOARD_ENABLED=false` turns off the dashboard and the `/dead-letters` endpoints. |
 
 Validation is strict on purpose: quantities must be whole numbers from 1 to 10,000,
 prices whole cents from 0, SKUs unique per order. Before this, a negative quantity
@@ -243,7 +284,10 @@ prices whole cents from 0, SKUs unique per order. Before this, a negative quanti
 
 Fault injection for demos (`faults` on `POST /orders`): `{"payment": true}` and
 `{"shipping": true}` make that step fail; `{"stall": "inventory" | "payment" |
-"shipping"}` makes that service hang, so you can watch the deadline rescue the order.
+"shipping"}` makes that service hang, so you can watch the deadline rescue the order;
+`{"crash": "inventory" | "payment" | "shipping"}` makes that service's handler throw
+until the message is replayed from its dead-letter queue (a stand-in for "deploy the
+fix, then replay").
 
 ## Verifying it yourself
 
@@ -256,7 +300,7 @@ SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all five services, 4s step deadline
 npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
 ```
 
-It runs 55 checks across 12 scenarios: (1) happy path reaches `completed`; (2) payment
+It runs 79 checks across 13 scenarios: (1) happy path reaches `completed`; (2) payment
 failure releases reserved stock; (3) shipping failure refunds payment **and** releases
 stock; (4) a duplicated event decrements stock exactly once; (5) a hung payment
 service times out and compensates; (6) a payment arriving after the timeout is
@@ -266,7 +310,10 @@ refused; (9) cancelling a finished order is a `409`; (10) invalid orders get a `
 and never touch stock; (11) a multi-line order with one unavailable line doesn't leak
 the other lines' stock; (12) the live feed pushes a saga as it runs, resumes from
 `Last-Event-ID` without repeats, `/stats` and the order timeline agree with what
-happened, and the dashboard is served with a strict CSP. There's also a narrated walkthrough:
+happened, and the dashboard is served with a strict CSP; (13) a crashing handler
+parks its message only in its own dead-letter queue, replay processes it exactly
+once, a replay after the saga gave up is refused, unparseable messages are parked at
+once and can be discarded. There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey
