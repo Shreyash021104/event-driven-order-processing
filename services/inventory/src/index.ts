@@ -13,70 +13,27 @@ import {
   type Faults,
   type OrderLine,
 } from "@shared/core";
-import type pg from "pg";
+import { STOCK_DDL, release, reserve } from "./stock.js";
 
 initTracing("inventory-service");
 const pool = createPool(process.env.DATABASE_URL);
 const CONSUMER = "inventory";
 
 const DDL = `
-CREATE TABLE IF NOT EXISTS stock (
-  sku TEXT PRIMARY KEY,
-  available INTEGER NOT NULL
-);
--- One row per successful reservation, so we can release exactly what was
--- reserved (compensation) and never release more than once.
-CREATE TABLE IF NOT EXISTS reservations (
-  order_id UUID PRIMARY KEY,
-  lines JSONB NOT NULL,
-  released BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+${STOCK_DDL}
 ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}
 `;
 
 async function seedStock(): Promise<void> {
   // Seed a few SKUs; SKU "OUT" is intentionally near-empty to demo failures.
+  // "BURST" is for the dashboard's load burst, so bursts never use up the
+  // demo SKUs (npm run bench seeds its own SKU per run instead).
   await pool.query(`
     INSERT INTO stock (sku, available) VALUES
-      ('WIDGET', 1000), ('GADGET', 500), ('GIZMO', 50), ('OUT', 0)
+      ('WIDGET', 1000), ('GADGET', 500), ('GIZMO', 50), ('OUT', 0), ('BURST', 1000000000)
     ON CONFLICT (sku) DO NOTHING
   `);
-}
-
-type ReserveResult = "reserved" | "insufficient" | "cancelled";
-
-async function reserve(client: pg.PoolClient, orderId: string, lines: OrderLine[]): Promise<ReserveResult> {
-  // A row may already exist for this order only as a tombstone: the saga
-  // gave up (timeout or customer cancel) and its release arrived BEFORE this
-  // order.created did. Reserving now would hold stock for a dead order.
-  const existing = await client.query("SELECT 1 FROM reservations WHERE order_id = $1", [orderId]);
-  if (existing.rowCount) return "cancelled";
-  // Atomically decrement each SKU only if enough is available. If any line
-  // can't be satisfied, the whole reservation fails. The savepoint matters:
-  // returning "insufficient" doesn't throw, so the outer transaction still
-  // COMMITs (it must, to record the dedupe row and the stock.failed event).
-  // Without rolling back to the savepoint, the earlier lines' decrements
-  // committed too and leaked stock on every partially-available order.
-  await client.query("SAVEPOINT reserve_lines");
-  for (const line of lines) {
-    const res = await client.query(
-      `UPDATE stock SET available = available - $2
-       WHERE sku = $1 AND available >= $2`,
-      [line.sku, line.quantity]
-    );
-    if (res.rowCount === 0) {
-      await client.query("ROLLBACK TO SAVEPOINT reserve_lines");
-      return "insufficient"; // insufficient stock (or unknown SKU)
-    }
-  }
-  await client.query("RELEASE SAVEPOINT reserve_lines");
-  await client.query(
-    "INSERT INTO reservations (order_id, lines) VALUES ($1, $2) ON CONFLICT (order_id) DO NOTHING",
-    [orderId, JSON.stringify(lines)]
-  );
-  return "reserved";
 }
 
 async function handle(event: Event, delivery: Delivery): Promise<void> {
@@ -112,31 +69,9 @@ async function handle(event: Event, delivery: Delivery): Promise<void> {
           });
         }
       } else if (event.name === "inventory.release") {
-        // Compensation: put the reserved quantities back, exactly once.
-        const { rows } = await client.query<{ lines: OrderLine[]; released: boolean }>(
-          "SELECT lines, released FROM reservations WHERE order_id = $1 FOR UPDATE",
-          [event.orderId]
-        );
-        const reservation = rows[0];
-        if (reservation && !reservation.released) {
-          for (const line of reservation.lines) {
-            await client.query("UPDATE stock SET available = available + $2 WHERE sku = $1", [
-              line.sku,
-              line.quantity,
-            ]);
-          }
-          await client.query("UPDATE reservations SET released = true WHERE order_id = $1", [
-            event.orderId,
-          ]);
-        } else if (!reservation) {
-          // Nothing reserved (yet). Record a released tombstone so that if
-          // the order.created is still on its way (a slow or retried
-          // delivery), reserve() refuses it instead of leaking stock.
-          await client.query(
-            "INSERT INTO reservations (order_id, lines, released) VALUES ($1, '[]', true) ON CONFLICT (order_id) DO NOTHING",
-            [event.orderId]
-          );
-        }
+        // Compensation: put the reserved quantities back exactly once, or
+        // leave a tombstone if nothing is reserved yet (see stock.ts).
+        await release(client, event.orderId);
       }
     });
   });
