@@ -6,7 +6,7 @@ Run by Claude acting as the leadership team for Shreyash Patange. Updated after 
 
 **Name:** Event-Driven Order Processing (descriptive name; renaming is Shreyash's decision).
 
-**Pitch:** A runnable Node.js + TypeScript reference for the hard parts of event-driven systems (sagas with compensation and deadlines, transactional outbox, idempotent consumers, distributed tracing) with an integration test that proves each one against real RabbitMQ and Postgres.
+**Pitch:** A runnable Node.js + TypeScript reference for the hard parts of event-driven systems (sagas with compensation and deadlines, transactional outbox, idempotent consumers, a CQRS read model, distributed tracing) with an integration test that proves each one against real RabbitMQ and Postgres.
 
 **Problem:** Saga articles show the happy path and a single rollback. Real systems also face hung services, late answers, customer cancellations, duplicate deliveries and the dual-write problem. Developers copying a tutorial inherit those gaps silently.
 
@@ -24,20 +24,20 @@ Run by Claude acting as the leadership team for Shreyash Patange. Updated after 
 
 ## Business model
 
-Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured (2026-12-15, one 2-vCPU, 7 GB machine, everything local): `npm run bench` finishes 80 to 110 orders per second at client concurrency 20 with end-to-end p50 about 1.1 to 1.4 s; the full integration suite runs in about 33 s with a 4 s step timeout. Capacity ceiling by construction: each service's outbox relay publishes at most 200 events per second (50 rows every 250 ms).
+Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured (2026-12-15, one 2-vCPU, 7 GB machine, everything local): with five services `npm run bench` finished 80 to 110 orders per second at client concurrency 20 with end-to-end p50 about 1.1 to 1.4 s; the full integration suite runs in about 33 s with a 4 s step timeout. Capacity ceiling by construction: each service's outbox relay publishes at most 200 events per second (50 rows every 250 ms). With the sixth service (tracking read model) on the same two CPUs: 63 to 71 orders per second (79 to 81 with it stopped, same session), read model lag p50 184 ms / p95 244 ms at about 3 orders/s and p95 1.6 s during a bench, full rebuild of 1,113 orders in 629 ms.
 
-## Status (updated 2026-12-15 06:10 IST)
+## Status (updated 2026-12-15 22:10 IST)
 
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | The core promise (no charge, stock or shipment for a failed order) is now checked under load on every PR | 0 users; not launched |
-| CPO | Load burst panel and per-step latency on the dashboard | No one-command quick start verified on a clean machine |
-| CTO | 55 unit + 14 Postgres race + 79 integration checks + bench invariants in CI; compensation race fixed in 3 services | Outbox relay is the latency bottleneck; fix waits on PR #2 |
-| CISO | `npm audit`: 0; burst is browser-only, no server-side load path | Dashboard and write endpoints have no auth |
-| COO | Bench runs in CI and writes its report to the job summary | No tagged release; 6 Dependabot PRs and PR #2 waiting |
-| CMO | Real numbers and a third real screenshot in README | No LAUNCH.md, no homepage |
-| CFO | Throughput and latency measured and published | Relay ceiling of 200 events/s per service limits any "scale" claim |
-| GC | MIT; CODE_OF_CONDUCT.md links the Contributor Covenant 2.1 | Name is generic; no trademark clearance |
+| CEO | First customer-facing capability shipped: order tracking page built from events | 0 users; not launched |
+| CPO | Customers can see status, charge, refund, tracking number and history by order id + email | No one-command quick start verified on a clean machine |
+| CTO | 68 unit + 24 Postgres + 95 integration checks + 10 bench invariants (incl. read model agreement) in CI | Outbox relay polling is now the latency floor for six consumers; fix waits on PR #2 |
+| CISO | Tracking lookup is POST, needs id + email, identical 404s; strict CSP; `npm audit`: 0 | Dashboard and write endpoints still have no auth; needed before any hosted demo |
+| COO | v1.1.0 cut in CHANGELOG; tag and release after merge | Quick start unverified (no Docker daemon in the build sandbox); 6 Dependabot PRs and PR #2 waiting |
+| CMO | LAUNCH.md drafted; fourth real screenshot (tracking page) | Subreddit rules and awesome-list sections not verified; no homepage |
+| CFO | Read model cost measured: about 15 to 20% throughput on two shared CPUs, lag published | Every extra consumer adds outbox poll waits; no batching yet |
+| GC | MIT; no new dependencies; lookup designed to avoid leaking emails or order existence | Name is generic; no trademark clearance |
 
 ## Roadmap (prioritized)
 
@@ -47,18 +47,20 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 4. [x] OpenTelemetry JS 3.0 upgrade, 8 moderate advisories to 0 (supersedes Dependabot #7) [CTO/CISO] (2026-12-14)
 5. [x] Dead-letter queue inspection, replay and discard in the API and dashboard, plus the retry/DLQ fan-out fix [CPO/CTO] (2026-12-14)
 6. [ ] One-command quick start that opens the dashboard, verified on a clean machine [COO/CPO]
-7. [ ] Tagged v1.1.0 release (CHANGELOG.md started 2026-12-14) [COO] (next, with item 6)
+7. [x] Tagged v1.1.0 release (CHANGELOG cut 2026-12-15; tag and GitHub release created after the PR merged) [COO] (2026-12-15)
 8. [x] `npm run bench`: load test with cross-database invariant checks in CI, measured numbers in README, per-step latency in `/stats`, dashboard Load burst; fixed the compensation-vs-forward-step race in inventory, payment and shipping [CFO/CTO] (2026-12-15)
 9. [ ] Merge the outbox relay lock fix (Shreyash's PR #2) [CTO, needs Shreyash]
 10. [ ] Delayed-message deadlines (RabbitMQ delayed exchange) as an alternative to polling, with a benchmark [CTO]
-11. [ ] Order read model: per-customer order history endpoint built from events [CPO]
+11. [x] Order tracking read model: tracking service, customer page, order history, lag and blue/green rebuild, bench invariant [CPO/CTO] (2026-12-15)
 12. [ ] Optional auth for the dashboard and write endpoints (token or basic auth) so it can run exposed [CISO]
-13. [ ] LAUNCH.md drafts and awesome-list submissions, using the dashboard screenshot [CMO]
+13. [ ] LAUNCH.md drafts (done 2026-12-15) and awesome-list submissions (sections still to verify) [CMO]
 14. [ ] 3-5 good first issues (CODE_OF_CONDUCT.md done 2026-12-15) [COO/GC]
 15. [ ] Dead-letter alerting: a `/stats` field and a webhook when a DLQ grows past a threshold [CTO/COO]
 16. [ ] Outbox relay wake-up (`NOTIFY` on insert) and larger batches, measured with `npm run bench` (after Shreyash decides PR #2) [CTO/CFO]
+17. [ ] Read model backfill from the services' outbox tables (orders placed before tracking started are missing) and batched event apply [CTO/CFO]
+18. [ ] Customer notifications with real content: tracking number and refund amount in the notification service's messages, from the read model [CPO]
 
-## Launch readiness checklist (6 of 13)
+## Launch readiness checklist (8 of 13)
 
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
@@ -68,11 +70,11 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 - [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities)
 - [x] Branch protection on main requiring CI status checks only [CISO/COO] (`build-and-test` required, 0 reviews; PRs merged under it)
 - [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, good first issues [COO/CMO] (all done except good first issues)
-- [ ] Semver tagged release with CHANGELOG.md [COO] (CHANGELOG.md exists; no tag yet)
+- [x] Semver tagged release with CHANGELOG.md [COO] (2026-12-15: v1.1.0)
 - [ ] Package or container publishing workflow prepared [COO]
 - [x] Cost and business model section with measured numbers [CFO] (2026-12-15: throughput, latency and relay ceiling measured with `npm run bench`)
 - [ ] Repo description, homepage and topics set [CMO] (description and 8 topics set; homepage missing)
-- [ ] LAUNCH.md drafted [CMO]
+- [x] LAUNCH.md drafted [CMO] (2026-12-15; subreddit rules marked unverified)
 
 Launch ready: **no**.
 
@@ -82,8 +84,14 @@ Launch ready: **no**.
 - Enable private vulnerability reporting (Settings, Security) so SECURITY.md's instructions work.
 - Homepage URL for the repo (none set).
 - Review the six open Dependabot PRs (#4, #5, #6, #8, #9, #10); #4 (Node 26 image) and #9 (TypeScript 7) are majors.
+- Before posting from LAUNCH.md: read r/node and r/javascript rules yourself (not verifiable from the build sandbox) and rewrite each draft in your own words.
 
 ## Sources
+
+- microservices.io, CQRS pattern (view database, replication lag): https://microservices.io/patterns/data/cqrs.html
+- Oskar Dudycz, Rebuilding event-driven read models (build in parallel and switch; events during rebuild): https://event-driven.io/pl/rebuilding_event_driven_read_models/
+- dev.to, CQRS pitfalls (stale read models, lag metrics; uncited): https://dev.to/alex_aslam/cqrs-pitfalls-why-your-read-model-is-stale-2f99
+- Hacker News, Show HN guidelines: https://news.ycombinator.com/showhn.html
 
 - Microsoft, Saga distributed transactions (no isolation, lost updates, dirty reads): https://learn.microsoft.com/sr-latn-rs/azure/architecture/reference-architectures/saga/saga
 - Temporal omes load generator (load only, no business invariant checks described): https://github.com/temporalio/omes
@@ -113,3 +121,4 @@ Launch ready: **no**.
 - 2026-12-10 14:10: Second leadership meeting. Shipped the live saga dashboard (SSE push from Postgres LISTEN/NOTIFY, `/stats`, per-step timelines, scenario buttons, cancel), bundled with CSP and an off switch, a protobufjs audit fix, issue/PR templates and a README comparison table. CTO wanted the OpenTelemetry 2.x upgrade first; it is next. Minutes: [meetings/2026-12-10-1410.md](meetings/2026-12-10-1410.md)
 - 2026-12-14 14:10: Third leadership meeting. Shipped dead-letter inspection, replay and discard (API, dashboard panel, timeline entries, `faults.crash`), built on a CTO correctness fix: retries and dead letters no longer fan out to every subscriber. Bundled the OpenTelemetry JS 3.0 upgrade (audit 8 to 0), CHANGELOG.md and a second real screenshot. Minutes: [meetings/2026-12-14-1410.md](meetings/2026-12-14-1410.md)
 - 2026-12-15 06:10: Fourth meeting. Shipped `npm run bench` (CFO/CTO): load test plus nine cross-database invariant checks, run in CI, per-step latency in `/stats`, dashboard Load burst. Its first run found a compensation race (leaked stock, a shipped cancelled order); fixed in inventory, payment and shipping with 14 Postgres race tests. CPO (read model) and CISO (auth) were outweighed. Minutes: [meetings/2026-12-15-0610.md](meetings/2026-12-15-0610.md)
+- 2026-12-15 22:10: Fifth meeting. Shipped the order tracking read model (CPO, under CTO's correctness conditions): a sixth service that builds one row per order from events, a customer page, lag and blue/green rebuild, and a bench invariant that it agrees with the services. Bundled v1.1.0 (COO) and LAUNCH.md (CMO). CISO's auth and COO's quick start were deferred. Minutes: [meetings/2026-12-15-2210.md](meetings/2026-12-15-2210.md)

@@ -2,12 +2,27 @@
 
 All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
-[Semantic Versioning](https://semver.org/). No version has been tagged yet; entries
-below are what has landed on `main` since 1.0.0.
+[Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+Everything that landed on `main` since 1.0.0. New: saga deadlines and cancellation,
+the live dashboard, dead-letter replay, `npm run bench`, and the customer tracking
+read model. No breaking API changes; existing databases and RabbitMQ queues keep working.
+
 ### Added
+- Tracking service (`services/tracking`, port 4100): a CQRS read model built only
+  from bus events. Customer page at `/track/` (order id + email), `POST /track`,
+  and operator endpoints `GET /customers/:email/orders`, `GET /projection` (lag,
+  counts, version) and `POST /projection/rebuild` (blue/green, no downtime). Rebuilds
+  automatically on start when the fold version changes; creates its own database if
+  an older Docker volume lacks it.
+- `npm run bench` checks that the read model agrees with the order, payment and
+  shipping databases once the run settles (skipped if the tracking service is down).
+- Integration scenario 14 (16 checks) and Postgres tests for the read model:
+  concurrent events for one order, rebuild during live traffic, one rebuild at a time.
 - `npm run bench`: load test with cross-database invariant checks. Places a mix of
   happy, declined, shipping-failure and cancelled orders (plus duplicate
   deliveries) at a chosen concurrency, reports throughput and end-to-end and

@@ -7,7 +7,10 @@ direct calls. When a step fails, the system automatically *undoes* the steps tha
 already succeeded (the saga pattern), leaving no money charged for an order that never
 shipped and no stock reserved for an order that failed. If a service **hangs** instead
 of failing, a per-step deadline fails the order and compensates it, and a customer can
-**cancel** an order at any point before it completes.
+**cancel** an order at any point before it completes. Customers can **track** their
+order on a page served by a sixth service that builds its own copy of every order
+from the events alone (a CQRS read model), so it keeps answering even when the
+order, payment or shipping service is down.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Orders flowing through the saga: one completes, one fails at payment and releases stock, one fails at shipping and refunds payment plus releases stock" width="100%" />
@@ -106,7 +109,8 @@ report in the job summary. A full sample report from a real run is in
 five services, RabbitMQ and Postgres local (`SAGA_STEP_TIMEOUT_MS=4000`):
 
 - 200 orders at client concurrency 20: about 80 to 110 orders finished per second
-  across six runs, end-to-end p50 about 1.1 to 1.4 s and p95 about 1.5 to 1.8 s, with
+  across six runs (five services; with the sixth, tracking, on the same two CPUs
+  it is 63 to 71, see the tracking section), end-to-end p50 about 1.1 to 1.4 s and p95 about 1.5 to 1.8 s, with
   compensations settled about 1 s after the last order finished.
 - Oversell test, 300 buyers for 50 units: 48 sold, 192 refused for lack of stock, 58
   cancelled, 2 units left (released by cancellations after the others had already
@@ -141,6 +145,75 @@ feed reports them, and the stats strip shows p50/p95 for each saga step.
   <br>
   <em>Real screenshot of a 50-order burst on the same machine.</em>
 </p>
+
+## "Where is my order?": a customer tracking page built from events
+
+No single service can answer a customer's real question. The order service knows the
+status, payment knows what was charged and refunded, shipping knows the tracking
+number. Calling all three on every page view couples the page to every service being
+up. The tracking service (`services/tracking`, port 4100) does what microservices.io
+calls CQRS: "a read-only 'replica' that is designed specifically to support that
+query", kept up to date by subscribing to events
+([pattern](https://microservices.io/patterns/data/cqrs.html)).
+
+Open **http://localhost:4100/**, enter an order id and the email it was placed with,
+and the page shows progress, the charge and any refund, the tracking number, the
+items and a plain-English history. It updates every 2 seconds until the order is final.
+
+<p align="center">
+  <img src="docs/tracking.png" alt="Customer tracking page for a cancelled order: progress bar stopped after Paid, '$40.00 charged, refund issued', Not shipped, the item, and a seven-line history ending in 'Order cancelled (found it cheaper locally)'" width="60%" />
+  <br>
+  <em>Real screenshot: an order cancelled after payment, looked up by order id and email.</em>
+</p>
+
+How it works:
+
+1. The service binds its own queue to all 13 event types, including the saga's
+   compensation commands (`payment.refund`, `shipping.cancel`), and writes each event
+   to a `tracking_journal` table keyed by event id, so a duplicate delivery is a no-op.
+2. In the same transaction it folds that order's whole journal into one `order_view`
+   row (`services/tracking/src/projection.ts`). The fold does not care about arrival
+   order: status is "the terminal event if there is one, otherwise the furthest step
+   seen", so a late `payment.completed` can never move a cancelled order back to paid.
+   A unit test checks all 120 orderings of a five-event order give the same row.
+3. A per-order advisory lock serializes two events for the same order arriving at
+   once. Without it, two transactions each fold a journal missing the other's event
+   and the last writer leaves a stale row; the test for this fails if the lock is removed.
+4. **Rebuild** (`POST /projection/rebuild`, or automatically on start when
+   `PROJECTION_VERSION` changes) builds a fresh table from the journal while the old
+   one keeps serving, then swaps them in one short transaction that blocks journal
+   inserts and first folds in whatever arrived during the build. Building a second
+   table and switching is the approach Oskar Dudycz calls "the preferred way"
+   ([article](https://event-driven.io/pl/rebuilding_event_driven_read_models/)). A test
+   applies live events during a rebuild and fails if the catch-up step is removed.
+
+Privacy: the lookup is a `POST` with the order id and email, so the email never lands
+in a URL, a server log or browser history; an unknown order and a wrong email get the
+identical `404`. The page is served with a strict CSP and renders all data as text.
+The operator endpoints (a customer's order list, projection status, rebuild) are off
+when `DASHBOARD_ENABLED=false`.
+
+What it costs, measured on the same 2-vCPU machine (all six services, RabbitMQ and
+Postgres on it):
+
+- Lag from an event being committed to the read model having it: p50 184 ms, p95
+  244 ms at about 3 orders per second; p50 344 ms, p95 1.6 s during a 200-order bench
+  run. Most of it is the 250 ms outbox poll that every consumer waits on.
+  `GET /projection` reports the live lag.
+- Throughput: `npm run bench` (200 orders, concurrency 20) finished 63 to 71 orders per
+  second over four runs with the tracking service running, and 79 to 81 over three
+  runs with it stopped. On one small machine the sixth consumer competes for the same
+  two CPUs; in a real deployment it would run on its own.
+- A full rebuild of 1,113 orders from 7,065 journal events took 629 ms.
+- Limitation: a read model only knows events it received. Orders placed before the
+  tracking service first started are not in it (159 in our local test database). It
+  does catch up on everything it missed while stopped, because its queue is durable:
+  600 orders placed while it was down all appeared after restart.
+
+`npm run bench` now also checks the read model: once the system settles, every
+order's status, kept charge and live shipment in `order_view` must match the order,
+payment and shipping databases. It held in every run, including 500-order runs at
+concurrency 50 with 60% cancellations and 20% duplicate deliveries.
 
 ## How this compares
 
@@ -207,6 +280,10 @@ All five are implemented here, each with a comment in the code explaining the wh
                               ┌────────────────────┐
                               │ Notification Service│  order.completed / order.failed
                               └────────────────────┘
+                              ┌────────────────────┐
+                              │  Tracking Service   │  every event -> journal -> one
+                              │  (read model, :4100)│  row per order for customers
+                              └────────────────────┘
 
  Every event carries a W3C trace context → the whole order is ONE trace in Jaeger.
 ```
@@ -233,7 +310,7 @@ The saga only undoes what actually happened, in reverse:
 
 | Layer | Choice |
 |---|---|
-| Services | 5 independent Node.js + TypeScript services (Order, Inventory, Payment, Shipping, Notification) |
+| Services | 6 independent Node.js + TypeScript services (Order, Inventory, Payment, Shipping, Notification, Tracking) |
 | Message broker | RabbitMQ (topic exchange, durable queues, dead-letter exchange, manual ack) |
 | Databases | PostgreSQL, **one per service** — real service-boundary isolation, no shared schema |
 | Coordination | Saga pattern with compensating transactions (Order Service orchestrates) |
@@ -344,6 +421,10 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | `GET /dead-letters/:queue?limit=20` | Up to 100 parked messages, oldest first: `messageId`, event, order, reason, attempts, when it was parked, replay count and the body as text. Messages stay in the queue. |
 | `POST /dead-letters/:queue/replay` | Body `{"messageIds": [...]}` or `{"all": true}` (up to 500). Sends them back to that service with a fresh retry budget; returns `replayed` and `notFound`. |
 | `POST /dead-letters/:queue/discard` | Body `{"messageIds": [...]}`. Drops them for good. |
+| `POST :4100/track` | Tracking service. Body `{"orderId", "email"}`. The customer view: `status`, `money`, `chargedCents`, `refundRequested`, `trackingNumber`, `items`, `history`, `final`, `asOf`. `404` for an unknown order or a wrong email (same body). The page is `GET :4100/track/`. |
+| `GET :4100/customers/:email/orders?limit=20` | Tracking service, operator. A customer's orders, newest first. |
+| `GET :4100/projection` | Tracking service, operator. Read model version, order and event counts, lag p50/p95/max over 5 minutes, last rebuild. |
+| `POST :4100/projection/rebuild` | Tracking service, operator. Rebuild the read model from its journal without downtime; `409` if one is running. |
 | `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). `DASHBOARD_ENABLED=false` turns off the dashboard and the `/dead-letters` endpoints. |
 
 Validation is strict on purpose: quantities must be whole numbers from 1 to 10,000,
@@ -364,13 +445,13 @@ mocks, real RabbitMQ, real per-service databases:
 
 ```bash
 npm run test:unit  # validation, saga state machine, bench logic; no infrastructure needed
-npm run migrate && npm run test:db  # Postgres race tests: reserve/release, charge/refund, dispatch/recall
-SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all five services, 4s step deadline
+npm run migrate && npm run test:db  # Postgres tests: reserve/release, charge/refund, dispatch/recall, read model
+SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all six services, 4s step deadline
 npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
 npm run bench      # load test + cross-database invariant checks (see above)
 ```
 
-It runs 79 checks across 13 scenarios: (1) happy path reaches `completed`; (2) payment
+It runs 95 checks across 14 scenarios: (1) happy path reaches `completed`; (2) payment
 failure releases reserved stock; (3) shipping failure refunds payment **and** releases
 stock; (4) a duplicated event decrements stock exactly once; (5) a hung payment
 service times out and compensates; (6) a payment arriving after the timeout is
@@ -383,7 +464,9 @@ the other lines' stock; (12) the live feed pushes a saga as it runs, resumes fro
 happened, and the dashboard is served with a strict CSP; (13) a crashing handler
 parks its message only in its own dead-letter queue, replay processes it exactly
 once, a replay after the saga gave up is refused, unparseable messages are parked at
-once and can be discarded. There's also a narrated walkthrough:
+once and can be discarded; (14) the tracking read model shows the right status,
+charge, refund and tracking number, needs the matching email, and a rebuild
+reproduces it exactly. There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey
@@ -414,12 +497,13 @@ start rabbitmq && brew services start postgresql@16`).
 
 ```bash
 npm install
-npm run migrate    # creates the five per-service databases (tables auto-create on boot)
-npm run dev        # all five services in one terminal
+npm run migrate    # creates the six per-service databases (tables auto-create on boot)
+npm run dev        # all six services in one terminal
 # place an order:
 curl -X POST http://localhost:4000/orders -H "Content-Type: application/json" \
   -d '{"customerEmail":"you@example.com","items":[{"sku":"WIDGET","quantity":2,"unitPriceCents":1500}]}'
 # then open http://localhost:4000/ to watch it in the dashboard,
+# or http://localhost:4100/ to track it as the customer (order id + email),
 # or GET http://localhost:4000/orders/<id> for its status + full saga log
 # changed your mind?
 curl -X POST http://localhost:4000/orders/<id>/cancel -H "Content-Type: application/json" \
@@ -440,7 +524,9 @@ http://localhost:16686.
 docker compose up --build
 ```
 
-Brings up RabbitMQ, Postgres (with all five databases), Jaeger, and the five services.
+Brings up RabbitMQ, Postgres (with all six databases), Jaeger, and the six services
+(customer tracking page on http://localhost:4100/). An existing Postgres volume from an
+older version lacks `tracking_svc`; the tracking service creates it on first start.
 Place an order against http://localhost:4000, then open **http://localhost:16686**,
 pick the `order-service`, and you'll see one trace spanning order → inventory → payment
 → shipping → notification — the entire order's journey across every service in one view.
@@ -463,6 +549,10 @@ pick the `order-service`, and you'll see one trace spanning order → inventory 
   `LISTEN`s and serves its own browsers, which is fine for an operator dashboard. For
   thousands of viewers you'd put the stream behind a dedicated push service and
   stop hitting the orders database per notification.
+- **The read model refolds an order's whole journal on every event.** Cheap at about
+  eight events per order, but it is six round trips per event. At scale you'd apply
+  events in batches and backfill a new read model from the services' outbox tables
+  (they keep sent rows) instead of starting empty.
 - **Dead-letter queues have no alerting yet.** Inspection and replay exist (above); a
   real system also pages someone when a dead-letter queue grows.
 

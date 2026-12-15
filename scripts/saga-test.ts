@@ -22,6 +22,10 @@
 //                           dead-letter queue only; it can be inspected,
 //                           replayed (processed exactly once) or discarded,
 //                           and a replay after the saga gave up is refused
+//  14. Order tracking     — the customer read model (tracking service) shows
+//                           each order's status, charge, refund and tracking
+//                           number from events alone; lookups need the right
+//                           email; a rebuild reproduces it exactly
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -33,6 +37,7 @@ import { connect as pgConnect } from "./_pg.js";
 import { connect as busConnect, publishEvent, makeEvent, closeBus, EXCHANGE } from "@shared/core";
 
 const ORDER_URL = process.env.ORDER_URL ?? "http://localhost:4000";
+const TRACKING_URL = process.env.TRACKING_URL ?? "http://localhost:4100";
 const STEP_TIMEOUT_MS = Number(process.env.SAGA_STEP_TIMEOUT_MS ?? 30000);
 const TERMINAL = ["completed", "failed", "cancelled"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -43,6 +48,28 @@ async function json(path: string, init?: RequestInit): Promise<{ status: number;
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
   return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+async function track(body: unknown): Promise<{ status: number; body: any }> {
+  const res = await fetch(`${TRACKING_URL}/track`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+/** Poll the tracking read model until the order shows `status` (it trails the services slightly). */
+async function waitForTracked(orderId: string, email: string, status: string, timeoutMs = 10000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let last: any = null;
+  while (Date.now() < deadline) {
+    const r = await track({ orderId, email });
+    last = r.body;
+    if (r.status === 200 && r.body.status === status) return r.body;
+    await sleep(200);
+  }
+  throw new Error(`tracking never showed ${orderId} as ${status} (last: ${JSON.stringify(last)?.slice(0, 200)})`);
 }
 
 async function deadCount(queue: string): Promise<number> {
@@ -484,6 +511,58 @@ async function main() {
   check("replay without ids is a 400", (await json("/dead-letters/payment/replay", { method: "POST", body: "{}" })).status === 400);
   check("discard does not accept all=true", (await json("/dead-letters/payment/discard", { method: "POST", body: JSON.stringify({ all: true }) })).status === 400);
   check("bad limit is a 400", (await json("/dead-letters/payment?limit=0")).status === 400);
+
+  // --- 14. Order tracking read model ---
+  console.log("\n[14] Order tracking (CQRS read model built from events)");
+  const email14 = `track-${Date.now()}@example.com`;
+  const o14 = await placeOrder({ customerEmail: email14, items: [{ sku: "WIDGET", quantity: 2, unitPriceCents: 1250 }] });
+  check("order completes", (await waitForStatus(o14)) === "completed");
+  const v14 = await waitForTracked(o14, email14.toUpperCase(), "completed");
+  const ship14 = await shipping.query("SELECT tracking_number FROM shipments WHERE order_id=$1", [o14]);
+  check("tracking shows the charge payment took", v14.chargedCents === 2500 && v14.money === "$25.00 charged", `got ${v14.chargedCents} / ${v14.money}`);
+  check("tracking shows shipping's tracking number", v14.trackingNumber === ship14.rows[0]?.tracking_number, `got ${v14.trackingNumber}`);
+  check("tracking lists the items and a five-step history", v14.items[0]?.sku === "WIDGET" && v14.history.length === 5, `got ${v14.history.length}`);
+  check("tracking marks it final", v14.final === true && typeof v14.asOf === "string");
+
+  const wrongEmail = await track({ orderId: o14, email: "someone-else@example.com" });
+  const unknown = await track({ orderId: crypto.randomUUID(), email: email14 });
+  check("wrong email is a 404", wrongEmail.status === 404);
+  check("unknown order gives the identical 404", unknown.status === 404 && unknown.body.error === wrongEmail.body.error);
+  check("missing email is a 400", (await track({ orderId: o14 })).status === 400);
+
+  const o14c = await placeOrder({
+    customerEmail: email14,
+    items: [{ sku: "GADGET", quantity: 1, unitPriceCents: 4000 }],
+    faults: { stall: "shipping" },
+  });
+  await waitForStatus(o14c, 10000, ["paid"]);
+  check("cancel accepted", (await cancel(o14c)).status === 202);
+  const v14c = await waitForTracked(o14c, email14, "cancelled");
+  // The refund request can trail the cancel event by a moment.
+  const deadlineC = Date.now() + 5000;
+  let money14c = v14c.money;
+  while (money14c !== "$40.00 charged, refund issued" && Date.now() < deadlineC) {
+    await sleep(200);
+    money14c = (await track({ orderId: o14c, email: email14 })).body.money;
+  }
+  check("cancelled order shows the refund", money14c === "$40.00 charged, refund issued", `got ${money14c}`);
+  check("cancelled order shows why", v14c.statusReason === "changed my mind", `got ${v14c.statusReason}`);
+
+  const list14 = await fetch(`${TRACKING_URL}/customers/${encodeURIComponent(email14)}/orders`).then((r) => r.json());
+  check("customer order list has both, newest first", list14.orders.map((v: any) => v.orderId).join() === [o14c, o14].join());
+
+  const proj = await fetch(`${TRACKING_URL}/projection`).then((r) => r.json());
+  check("projection reports version and lag", proj.version.rebuildNeeded === false && proj.lagMs.samples > 0 && proj.lagMs.p50 !== null, JSON.stringify(proj));
+  const before14 = (await track({ orderId: o14, email: email14 })).body;
+  const rb = await fetch(`${TRACKING_URL}/projection/rebuild`, { method: "POST" });
+  const rbBody = await rb.json();
+  check("rebuild succeeds", rb.status === 200 && rbBody.orders >= 2, `got ${rb.status} ${JSON.stringify(rbBody)}`);
+  const after14 = (await track({ orderId: o14, email: email14 })).body;
+  check("rebuild reproduces the view exactly", JSON.stringify(after14) === JSON.stringify(before14));
+
+  const page14 = await fetch(`${TRACKING_URL}/track/`);
+  const csp14 = page14.headers.get("content-security-policy") ?? "";
+  check("customer page is served with a strict CSP", page14.status === 200 && csp14.includes("script-src 'self'") && !csp14.includes("unsafe"));
 
   await inventory.end();
   await payment.end();

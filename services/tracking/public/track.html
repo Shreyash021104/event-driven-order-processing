@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Track your order</title>
+  <link rel="stylesheet" href="track.css">
+  <script src="track.js" defer></script>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <h1>Track your order</h1>
+      <p class="sub">Enter the order id from your confirmation and the email you ordered with.</p>
+    </header>
+
+    <form id="lookup" class="card" novalidate>
+      <label for="order-id">Order id</label>
+      <input id="order-id" name="orderId" autocomplete="off" spellcheck="false" placeholder="e.g. 3f2b1c9e-..." required>
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      <button type="submit" id="go">Track order</button>
+      <p id="form-msg" class="msg" role="status" aria-live="polite"></p>
+    </form>
+
+    <section id="result" class="card" hidden aria-live="polite">
+      <div class="head">
+        <div>
+          <p class="k">Order <span id="r-id" class="mono"></span></p>
+          <h2 id="r-headline"></h2>
+          <p id="r-reason" class="reason" hidden></p>
+        </div>
+        <span id="r-badge" class="badge"></span>
+      </div>
+
+      <ol id="r-steps" class="steps" aria-label="Order progress"></ol>
+
+      <dl class="facts">
+        <div><dt>Payment</dt><dd id="r-money"></dd></div>
+        <div><dt>Shipment</dt><dd id="r-ship"></dd></div>
+        <div><dt>Total</dt><dd id="r-total"></dd></div>
+        <div><dt>Placed</dt><dd id="r-placed"></dd></div>
+      </dl>
+
+      <h3>Items</h3>
+      <ul id="r-items" class="items"></ul>
+
+      <h3>History</h3>
+      <ol id="r-history" class="history"></ol>
+
+      <p id="r-fresh" class="fresh"></p>
+    </section>
+  </main>
+</body>
+</html>
