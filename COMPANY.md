@@ -34,7 +34,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 | CPO | Customers can see status, charge, refund, tracking number and history by order id + email | No one-command quick start verified on a clean machine |
 | CTO | 68 unit + 24 Postgres + 95 integration checks + 10 bench invariants (incl. read model agreement) in CI | Outbox relay polling is now the latency floor for six consumers; fix waits on PR #2 |
 | CISO | Tracking lookup is POST, needs id + email, identical 404s; strict CSP; `npm audit`: 0 | Dashboard and write endpoints still have no auth; needed before any hosted demo |
-| COO | v1.1.0 cut in CHANGELOG; tag and release after merge | Quick start unverified (no Docker daemon in the build sandbox); 6 Dependabot PRs and PR #2 waiting |
+| COO | v1.1.0 cut in CHANGELOG; tag and release blocked for automation (HTTP 403), needs Shreyash | Quick start unverified (no Docker daemon in the build sandbox); 6 Dependabot PRs and PR #2 waiting |
 | CMO | LAUNCH.md drafted; fourth real screenshot (tracking page) | Subreddit rules and awesome-list sections not verified; no homepage |
 | CFO | Read model cost measured: about 15 to 20% throughput on two shared CPUs, lag published | Every extra consumer adds outbox poll waits; no batching yet |
 | GC | MIT; no new dependencies; lookup designed to avoid leaking emails or order existence | Name is generic; no trademark clearance |
@@ -47,7 +47,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 4. [x] OpenTelemetry JS 3.0 upgrade, 8 moderate advisories to 0 (supersedes Dependabot #7) [CTO/CISO] (2026-12-14)
 5. [x] Dead-letter queue inspection, replay and discard in the API and dashboard, plus the retry/DLQ fan-out fix [CPO/CTO] (2026-12-14)
 6. [ ] One-command quick start that opens the dashboard, verified on a clean machine [COO/CPO]
-7. [x] Tagged v1.1.0 release (CHANGELOG cut 2026-12-15; tag and GitHub release created after the PR merged) [COO] (2026-12-15)
+7. [ ] Tagged v1.1.0 release: CHANGELOG cut and `package.json` at 1.1.0 (2026-12-15); the tag and GitHub release need Shreyash, because this automation is not allowed to push tags or create releases [COO, needs Shreyash]
 8. [x] `npm run bench`: load test with cross-database invariant checks in CI, measured numbers in README, per-step latency in `/stats`, dashboard Load burst; fixed the compensation-vs-forward-step race in inventory, payment and shipping [CFO/CTO] (2026-12-15)
 9. [ ] Merge the outbox relay lock fix (Shreyash's PR #2) [CTO, needs Shreyash]
 10. [ ] Delayed-message deadlines (RabbitMQ delayed exchange) as an alternative to polling, with a benchmark [CTO]
@@ -60,7 +60,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 17. [ ] Read model backfill from the services' outbox tables (orders placed before tracking started are missing) and batched event apply [CTO/CFO]
 18. [ ] Customer notifications with real content: tracking number and refund amount in the notification service's messages, from the read model [CPO]
 
-## Launch readiness checklist (8 of 13)
+## Launch readiness checklist (7 of 13)
 
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
@@ -70,7 +70,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 - [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities)
 - [x] Branch protection on main requiring CI status checks only [CISO/COO] (`build-and-test` required, 0 reviews; PRs merged under it)
 - [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, good first issues [COO/CMO] (all done except good first issues)
-- [x] Semver tagged release with CHANGELOG.md [COO] (2026-12-15: v1.1.0)
+- [ ] Semver tagged release with CHANGELOG.md [COO] (CHANGELOG 1.1.0 ready; tag and release must be created by Shreyash)
 - [ ] Package or container publishing workflow prepared [COO]
 - [x] Cost and business model section with measured numbers [CFO] (2026-12-15: throughput, latency and relay ceiling measured with `npm run bench`)
 - [ ] Repo description, homepage and topics set [CMO] (description and 8 topics set; homepage missing)
@@ -79,6 +79,8 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 Launch ready: **no**.
 
 ## Open decisions for Shreyash
+
+- Create the v1.1.0 release: tag `v1.1.0` on the merge commit of PR #14 (`ce35a4c`) and paste the `[1.1.0]` section of CHANGELOG.md as the release notes (GitHub, Releases, Draft a new release).
 
 - Merge or close PR #2 (outbox relay lock fix). It fixes a real duplicate-publish bug, and the bench shows the relay is the biggest share of step latency; the follow-up wake-up fix touches the same function.
 - Enable private vulnerability reporting (Settings, Security) so SECURITY.md's instructions work.
