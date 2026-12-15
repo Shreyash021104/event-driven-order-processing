@@ -4,6 +4,7 @@ import {
   DEFAULTS,
   allowedOutcomes,
   checkInvariants,
+  checkTrackingView,
   parseArgs,
   parseMix,
   percentile,
@@ -192,4 +193,29 @@ test("checkInvariants: deadline timeouts are reported as an outcome problem, not
   const bad = r.filter((i) => !i.ok);
   assert.deepEqual(bad.map((i) => [i.name, i.kind]), [["every order ended the way its scenario should", "outcome"]]);
   assert.match(bad[0].detail, /1 of them hit the saga step deadline/);
+});
+
+test("checkTrackingView: agrees when the read model matches every service", () => {
+  const views = new Map([
+    ["a", { status: "completed", chargedCents: 1000, refundRequested: false, trackingNumber: "T1", shipmentCancelRequested: false }],
+    ["b", { status: "failed", chargedCents: 0, refundRequested: false, trackingNumber: null, shipmentCancelRequested: false }],
+  ]);
+  const r = checkTrackingView([order({ id: "a" }), failed({ id: "b" })], views);
+  assert.equal(r.ok, true, r.detail);
+});
+
+test("checkTrackingView: catches a stale status, a charge shown as kept, a missing view", () => {
+  const ok = { status: "completed", chargedCents: 1000, refundRequested: false, trackingNumber: "T1", shipmentCancelRequested: false };
+  const r = checkTrackingView(
+    [order({ id: "a" }), order({ id: "b" }), failed({ id: "c" }), order({ id: "d" })],
+    new Map([
+      ["a", { ...ok, status: "paid" }],
+      ["b", ok],
+      ["c", { status: "failed", chargedCents: 1000, refundRequested: false, trackingNumber: null, shipmentCancelRequested: false }],
+    ])
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.kind, "consistency");
+  assert.deepEqual(r.examples.sort(), ["a", "c", "d"]);
+  assert.match(r.detail, /1 missing/);
 });

@@ -45,6 +45,7 @@ jobs:
       DB_PAYMENT_SVC: postgres://postgres:postgres@localhost:5432/payment_svc
       DB_SHIPPING_SVC: postgres://postgres:postgres@localhost:5432/shipping_svc
       DB_NOTIFICATION_SVC: postgres://postgres:postgres@localhost:5432/notification_svc
+      DB_TRACKING_SVC: postgres://postgres:postgres@localhost:5432/tracking_svc
       # Short saga step deadline so the timeout scenarios finish in seconds.
       SAGA_STEP_TIMEOUT_MS: "4000"
 
@@ -66,10 +67,10 @@ jobs:
       - name: Create per-service databases
         run: npm run migrate
 
-      - name: Postgres race tests (reserve vs release, charge vs refund, dispatch vs recall)
+      - name: Postgres tests (reserve vs release, charge vs refund, dispatch vs recall, read model rebuild)
         run: npm run test:db
 
-      - name: Start all five services
+      - name: Start all six services
         run: npm run dev > services.log 2>&1 &
 
       - name: Wait for the order service
@@ -79,10 +80,17 @@ jobs:
             sleep 2
           done
 
+      - name: Wait for the tracking service
+        run: |
+          for i in $(seq 1 40); do
+            curl -sf http://localhost:4100/health && break
+            sleep 2
+          done
+
       - name: Run the saga, deadline, cancel and idempotency integration test
         run: npm run test:saga
 
-      - name: Load test with cross-database invariant checks (fails on any broken invariant)
+      - name: Load test with cross-database and read model invariant checks (fails on any broken invariant)
         run: npm run bench -- --orders 150 --concurrency 10 --markdown bench-report.md
 
       - name: Show the bench report in the job summary

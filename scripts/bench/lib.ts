@@ -438,6 +438,44 @@ export function checkInvariants(orders: OrderFacts[], stock: StockFacts, stockLi
   return results;
 }
 
+/** What the tracking read model (services/tracking) says about one order. */
+export interface TrackingFacts {
+  status: string;
+  chargedCents: number;
+  refundRequested: boolean;
+  trackingNumber: string | null;
+  shipmentCancelRequested: boolean;
+}
+
+/**
+ * The customer-facing read model is built only from events, in its own
+ * database. Once the system settles it must tell the customer the same story
+ * the services' own databases tell: same final status, a charge it shows as
+ * kept exactly when payment holds a captured charge, and a live shipment
+ * exactly when shipping holds a dispatched one.
+ */
+export function checkTrackingView(orders: OrderFacts[], views: Map<string, TrackingFacts>): InvariantResult {
+  const wrong = orders.filter((o) => {
+    const v = views.get(o.id);
+    if (!v) return true;
+    const keptCharge = v.chargedCents > 0 && !v.refundRequested;
+    const liveShipment = v.trackingNumber !== null && !v.shipmentCancelRequested;
+    return (
+      v.status !== o.status ||
+      keptCharge !== (o.payment?.status === "captured") ||
+      (keptCharge && v.chargedCents !== o.payment?.amountCents) ||
+      liveShipment !== (o.shipment === "dispatched")
+    );
+  });
+  const missing = orders.filter((o) => !views.has(o.id)).length;
+  return check(
+    "the customer tracking view agrees with the services",
+    wrong,
+    `${orders.length} order(s): same status, charge and shipment in the read model as in the order, payment and shipping databases`,
+    (n) => `${n} order(s) where the read model disagrees with the services` + (missing ? ` (${missing} missing from it)` : "")
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------

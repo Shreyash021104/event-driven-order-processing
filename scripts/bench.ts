@@ -9,6 +9,9 @@
 //    end-to-end and per-step latency from the services' own timestamps.
 // 4. Checks the saga invariants across all five databases (scripts/bench/lib.ts)
 //    until they hold or the timeout passes, and exits 1 if any is broken.
+//    If the tracking service is running (TRACKING_URL, default
+//    http://localhost:4100), also checks that its event-built read model tells
+//    customers the same story as the services' own databases.
 //
 // Needs the services running (npm run dev or docker compose) and direct
 // access to their databases, like npm run test:saga. It writes only its own
@@ -21,6 +24,7 @@ import { connect as busConnect, closeBus, publishEvent, type Event } from "@shar
 import {
   USAGE,
   checkInvariants,
+  checkTrackingView,
   faultsFor,
   parseArgs,
   planOrders,
@@ -33,6 +37,7 @@ import {
   type Kind,
   type OrderFacts,
   type PlannedOrder,
+  type TrackingFacts,
 } from "./bench/lib.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -71,15 +76,23 @@ async function main(): Promise<number> {
     payment: pgConnect("payment_svc"),
     shipping: pgConnect("shipping_svc"),
   };
+  const trackingUrl = process.env.TRACKING_URL ?? "http://localhost:4100";
+  const trackingUp = (await fetch(`${trackingUrl}/health`).catch(() => null))?.ok === true;
+  const tracking = trackingUp ? pgConnect("tracking_svc") : null;
+  if (!trackingUp) console.error(`bench: tracking service not answering at ${trackingUrl}/health; skipping the read model check`);
   try {
-    return await run(o, db);
+    return await run(o, db, tracking);
   } finally {
-    await Promise.all(Object.values(db).map((p) => p.end().catch(() => {})));
+    await Promise.all([...Object.values(db), ...(tracking ? [tracking] : [])].map((p) => p.end().catch(() => {})));
     await closeBus();
   }
 }
 
-async function run(o: BenchOptions, db: Record<"orders" | "inventory" | "payment" | "shipping", ReturnType<typeof pgConnect>>): Promise<number> {
+async function run(
+  o: BenchOptions,
+  db: Record<"orders" | "inventory" | "payment" | "shipping", ReturnType<typeof pgConnect>>,
+  tracking: ReturnType<typeof pgConnect> | null
+): Promise<number> {
   const runId = randomBytes(4).toString("hex");
   const sku = `BENCH-${runId}`;
   const email = `bench+${runId}@example.com`;
@@ -182,6 +195,7 @@ async function run(o: BenchOptions, db: Record<"orders" | "inventory" | "payment
     facts = await gatherFacts(db, ids, kindOf, o.quantity);
     const { rows: s } = await db.inventory.query<{ available: number }>("SELECT available FROM stock WHERE sku = $1", [sku]);
     invariants = checkInvariants(facts, { seeded: o.stock, available: s[0]?.available ?? Number.NaN }, stockLimited);
+    if (tracking) invariants.push(checkTrackingView(facts, await trackingViews(tracking, ids)));
     const consistent = invariants.filter((i) => i.kind === "consistency").every((i) => i.ok);
     if (consistent) {
       settleMs = Date.now() - allFinishedAt;
@@ -236,6 +250,15 @@ async function run(o: BenchOptions, db: Record<"orders" | "inventory" | "payment
   if (o.markdown) await writeFile(o.markdown, md);
   console.error(result.passed ? `bench ${runId}: all invariants held` : `bench ${runId}: INVARIANTS BROKEN (see table above)`);
   return result.passed ? 0 : 1;
+}
+
+/** What the tracking read model shows for each bench order. */
+async function trackingViews(tracking: ReturnType<typeof pgConnect>, ids: string[]): Promise<Map<string, TrackingFacts>> {
+  const { rows } = await tracking.query<{ order_id: string; view: TrackingFacts }>(
+    "SELECT order_id, view FROM order_view WHERE order_id = ANY($1::uuid[])",
+    [ids]
+  );
+  return new Map(rows.map((r) => [r.order_id, r.view]));
 }
 
 /** Read each bench order's state from all four databases that hold part of it. */
