@@ -73,6 +73,10 @@
       $("t-latency").textContent = s.completion.count ? pair(s.completion.p50Ms, s.completion.p95Ms) : "-";
       $("t-comp").textContent = s.compensationsTriggered;
       $("t-timeouts").textContent = s.timeouts;
+      for (const step of ["inventory", "payment", "shipping"]) {
+        const st = s.steps && s.steps[step];
+        $("s-" + step).textContent = st && st.count ? pair(st.p50Ms, st.p95Ms) : "-";
+      }
     } catch (e) {
       /* tiles keep their last values; the connection badge shows outages */
     }
@@ -211,6 +215,7 @@
   function onSaga(e) {
     if (seenEvents.has(e.id)) return;
     seenEvents.add(e.id);
+    burstSaw(e);
     if (seenEvents.size > 5000) seenEvents.delete(seenEvents.values().next().value);
     addFeedItem(e);
     const known = orders.get(e.orderId);
@@ -372,6 +377,129 @@
     }, 3000);
   }
 
+
+  // ---- load burst ----
+  // Places many orders from this browser (10 in flight at a time) and times
+  // each saga from "POST /orders answered" to "its final state arrived on the
+  // live feed". No server-side load generator exists, so the dashboard cannot
+  // be turned into a load amplifier; the server sees ordinary orders.
+  const BURST_CONCURRENCY = 10;
+  const BURST_TIMEOUT_MS = 60000;
+  let burst = null; // { n, placed, failedToPlace, orders: Map(id -> {kind, t0, t1, status}), started, timer }
+
+  function burstKinds(n) {
+    // 70/10/10/10, spread through the run rather than in blocks.
+    const kinds = [];
+    for (let i = 0; i < n; i++) {
+      const r = i % 10;
+      kinds.push(r === 3 ? "payment" : r === 6 ? "shipping" : r === 9 ? "cancel" : "happy");
+    }
+    return kinds;
+  }
+
+  function burstSaw(e) {
+    if (!burst) return;
+    const o = burst.orders.get(e.orderId);
+    if (!o || o.t1 || !TERMINAL.has(e.status)) return;
+    o.t1 = performance.now();
+    o.status = e.status;
+    renderBurst();
+  }
+
+  function pct(sorted, p) {
+    if (!sorted.length) return null;
+    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+  }
+
+  function renderBurst(final) {
+    if (!burst) return;
+    const all = [...burst.orders.values()];
+    const done = all.filter((o) => o.t1);
+    const total = burst.n;
+    $("burst-bar").style.width = Math.round(((done.length + burst.failedToPlace) / total) * 100) + "%";
+    $("burst-msg").textContent =
+      (final ? "Burst finished: " : "Running: ") +
+      burst.placed + " of " + total + " placed, " + done.length + " finished" +
+      (burst.failedToPlace ? ", " + burst.failedToPlace + " could not be placed" : "") +
+      (final && done.length < burst.placed ? ", " + (burst.placed - done.length) + " still in flight after " + BURST_TIMEOUT_MS / 1000 + "s" : "") +
+      ".";
+    if (!final) return;
+    const lat = done.filter((o) => !o.untimed).map((o) => Math.round(o.t1 - o.t0)).sort((a, b) => a - b);
+    const lastDone = done.reduce((m, o) => Math.max(m, o.t1), burst.started);
+    const secs = Math.max((lastDone - burst.started) / 1000, 0.001);
+    const outcomes = {};
+    for (const o of done) {
+      const key = o.kind + " \u2192 " + o.status;
+      outcomes[key] = (outcomes[key] || 0) + 1;
+    }
+    const dl = $("burst-result");
+    dl.replaceChildren(
+      el("dt", { text: "Throughput" }), el("dd", { text: (done.length / secs).toFixed(1) + " orders/s finished (" + done.length + " in " + secs.toFixed(1) + " s)" }),
+      el("dt", { text: "Time to finish" }), el("dd", { text: lat.length ? "p50 " + ms(pct(lat, 50)) + ", p95 " + ms(pct(lat, 95)) + ", max " + ms(lat[lat.length - 1]) : "-" }),
+      el("dt", { text: "Outcomes" }), el("dd", { text: Object.entries(outcomes).sort((a, b) => b[1] - a[1]).map(([k, v]) => v + " " + k).join(", ") || "-" })
+    );
+    dl.hidden = false;
+  }
+
+  async function runBurst() {
+    if (burst && !burst.finished) return;
+    const n = Number($("burst-n").value) || 50;
+    const kinds = burstKinds(n);
+    const btn = $("burst-go");
+    btn.disabled = true;
+    $("burst-result").hidden = true;
+    burst = { n, placed: 0, failedToPlace: 0, orders: new Map(), started: performance.now(), finished: false };
+    let next = 0;
+    const placeOne = async (kind) => {
+      const payload = { customerEmail: "burst@example.com", items: [{ sku: "BURST", quantity: 1, unitPriceCents: 1000 }] };
+      if (kind === "payment") payload.faults = { payment: true };
+      if (kind === "shipping") payload.faults = { shipping: true };
+      try {
+        const created = await api("/orders", { method: "POST", body: JSON.stringify(payload) });
+        burst.orders.set(created.id, { kind, t0: performance.now(), t1: 0, status: created.status });
+        burst.placed++;
+        if (kind === "cancel") {
+          await new Promise((r) => setTimeout(r, Math.random() * 400));
+          await api("/orders/" + encodeURIComponent(created.id) + "/cancel", {
+            method: "POST",
+            body: JSON.stringify({ reason: "load burst" }),
+          }).catch(() => {}); /* 409: it finished first, which is a valid outcome */
+        }
+      } catch (e) {
+        burst.failedToPlace++;
+      }
+      renderBurst();
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(BURST_CONCURRENCY, n) }, async () => {
+        while (next < n) await placeOne(kinds[next++]);
+      })
+    );
+    // Wait for every placed order to reach a final state on the live feed.
+    const deadline = performance.now() + BURST_TIMEOUT_MS;
+    while (performance.now() < deadline && [...burst.orders.values()].some((o) => !o.t1)) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    // The live feed can miss an event (for example across a reconnect): ask
+    // the API directly about any order still unaccounted for.
+    for (const [id, o] of burst.orders) {
+      if (o.t1) continue;
+      try {
+        const body = await api("/orders/" + encodeURIComponent(id));
+        if (TERMINAL.has(body.order.status)) {
+          o.t1 = performance.now();
+          o.status = body.order.status;
+          o.untimed = true; // seen by polling, so its time would be wrong
+        }
+      } catch (e) {
+        /* stays "in flight" in the summary */
+      }
+    }
+    burst.finished = true;
+    renderBurst(true);
+    btn.disabled = false;
+  }
+
   // ---- scenario launcher ----
   function buildLauncher() {
     const wrap = $("scenarios");
@@ -409,6 +537,7 @@
 
   async function init() {
     buildLauncher();
+    $("burst-go").addEventListener("click", () => runBurst());
     $("status-filter").addEventListener("change", () => loadOrders().catch(() => {}));
     // Show the most recent transitions, then stream everything after them.
     let cursor = "0";
