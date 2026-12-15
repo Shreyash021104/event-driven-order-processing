@@ -66,6 +66,9 @@ jobs:
       - name: Create per-service databases
         run: npm run migrate
 
+      - name: Postgres race tests (reserve vs release, charge vs refund, dispatch vs recall)
+        run: npm run test:db
+
       - name: Start all five services
         run: npm run dev > services.log 2>&1 &
 
@@ -78,6 +81,13 @@ jobs:
 
       - name: Run the saga, deadline, cancel and idempotency integration test
         run: npm run test:saga
+
+      - name: Load test with cross-database invariant checks (fails on any broken invariant)
+        run: npm run bench -- --orders 150 --concurrency 10 --markdown bench-report.md
+
+      - name: Show the bench report in the job summary
+        if: always()
+        run: cat bench-report.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
       - name: Dump service logs on failure
         if: failure()

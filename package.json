@@ -12,7 +12,7 @@
     "services/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p services/order/tsconfig.json && tsc --noEmit -p services/inventory/tsconfig.json && tsc --noEmit -p services/payment/tsconfig.json && tsc --noEmit -p services/shipping/tsconfig.json && tsc --noEmit -p services/notification/tsconfig.json",
+    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p services/order/tsconfig.json && tsc --noEmit -p services/inventory/tsconfig.json && tsc --noEmit -p services/payment/tsconfig.json && tsc --noEmit -p services/shipping/tsconfig.json && tsc --noEmit -p services/notification/tsconfig.json && tsc --noEmit -p scripts/tsconfig.json",
     "migrate": "tsx scripts/migrate.ts",
     "start:order": "tsx services/order/src/index.ts",
     "start:inventory": "tsx services/inventory/src/index.ts",
@@ -22,7 +22,9 @@
     "dev": "tsx scripts/run-all.ts",
     "demo": "tsx scripts/demo.ts",
     "test:saga": "tsx scripts/saga-test.ts",
-    "test:unit": "tsx --test shared/test/*.test.ts services/order/test/*.test.ts"
+    "bench": "tsx scripts/bench.ts",
+    "test:unit": "tsx --test shared/test/*.test.ts services/order/test/*.test.ts scripts/test/*.test.ts",
+    "test:db": "tsx --test --test-concurrency=1 services/inventory/test/*.test.ts services/payment/test/*.test.ts services/shipping/test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "noEmit": true, "declaration": false, "sourceMap": false },
+  "include": ["bench.ts", "bench/**/*.ts", "test/**/*.ts", "_pg.ts"]
+}

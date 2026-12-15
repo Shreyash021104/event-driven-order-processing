@@ -13,22 +13,14 @@ import {
   type Event,
   type Faults,
 } from "@shared/core";
-import { randomUUID } from "node:crypto";
+import { SHIPMENTS_DDL, dispatch, recall } from "./shipments.js";
 
 initTracing("shipping-service");
 const pool = createPool(process.env.DATABASE_URL);
 const CONSUMER = "shipping";
 
 const DDL = `
-CREATE TABLE IF NOT EXISTS shipments (
-  order_id UUID PRIMARY KEY,
-  shipment_id UUID NOT NULL,
-  tracking_number TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
--- dispatched | recalled (cancelled after dispatch) | cancelled (tombstone:
--- the saga gave up before shipping ran, so a late request must not ship).
-ALTER TABLE shipments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'dispatched';
+${SHIPMENTS_DDL}
 ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}
 `;
@@ -38,18 +30,8 @@ async function handle(event: Event, delivery: Delivery): Promise<void> {
     await withIdempotency(pool, CONSUMER, event, async (client) => {
       if (event.name === "shipping.cancel") {
         // Compensation for a timed-out or cancelled order. Recall the
-        // shipment if one went out; otherwise leave a tombstone.
-        const recalled = await client.query(
-          "UPDATE shipments SET status = 'recalled' WHERE order_id = $1 AND status = 'dispatched'",
-          [event.orderId]
-        );
-        if (!recalled.rowCount) {
-          await client.query(
-            `INSERT INTO shipments (order_id, shipment_id, tracking_number, status)
-             VALUES ($1, $2, '', 'cancelled') ON CONFLICT (order_id) DO NOTHING`,
-            [event.orderId, randomUUID()]
-          );
-        }
+        // shipment if one went out; otherwise leave a tombstone (shipments.ts).
+        await recall(client, event.orderId);
         return;
       }
       if (event.name !== "payment.completed") return;
@@ -65,15 +47,6 @@ async function handle(event: Event, delivery: Delivery): Promise<void> {
         console.log(`[shipping] stalling on order ${event.orderId} (fault injection)`);
         return;
       }
-      const prior = await client.query<{ status: string }>(
-        "SELECT status FROM shipments WHERE order_id = $1",
-        [event.orderId]
-      );
-      if (prior.rows[0]?.status === "cancelled") {
-        await enqueue(client, "shipping.failed", event.orderId, { reason: "order cancelled" });
-        return;
-      }
-
       // Fails if the global FAIL_SHIPPING flag is set OR this order requested
       // a shipping fault. A shipping failure is the most interesting path:
       // it triggers the FULL compensation chain (refund payment + release
@@ -85,14 +58,17 @@ async function handle(event: Event, delivery: Delivery): Promise<void> {
         return;
       }
 
-      const shipmentId = randomUUID();
-      const trackingNumber = `TRK-${shipmentId.slice(0, 8).toUpperCase()}`;
-      await client.query(
-        `INSERT INTO shipments (order_id, shipment_id, tracking_number)
-         VALUES ($1, $2, $3) ON CONFLICT (order_id) DO NOTHING`,
-        [event.orderId, shipmentId, trackingNumber]
-      );
-      await enqueue(client, "shipping.dispatched", event.orderId, { shipmentId, trackingNumber });
+      // dispatch() refuses when a cancel tombstone is already there: the saga
+      // gave up on this order before shipping ran, so it must not ship.
+      const shipment = await dispatch(client, event.orderId);
+      if (shipment.kind === "refused") {
+        await enqueue(client, "shipping.failed", event.orderId, { reason: "order cancelled" });
+        return;
+      }
+      await enqueue(client, "shipping.dispatched", event.orderId, {
+        shipmentId: shipment.shipmentId,
+        trackingNumber: shipment.trackingNumber,
+      });
     });
   });
 }

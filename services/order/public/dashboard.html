@@ -27,6 +27,13 @@
     <div class="tile"><span class="k">Dead letters</span><span class="v" id="t-dead">-</span></div>
   </section>
 
+  <section class="steps" aria-label="Time per saga step, last 24 hours">
+    <span class="k">p50 / p95 per step:</span>
+    <span class="step">inventory <b id="s-inventory">-</b></span>
+    <span class="step">payment <b id="s-payment">-</b></span>
+    <span class="step">shipping <b id="s-shipping">-</b></span>
+  </section>
+
   <section class="launch" aria-label="Place a demo order">
     <h2>Run a scenario</h2>
     <div class="launch-row">
@@ -35,6 +42,19 @@
     </div>
     <div class="scenarios" id="scenarios"></div>
     <p class="hint" id="launch-msg" aria-live="polite"></p>
+  </section>
+
+  <section class="launch burst" aria-label="Load burst">
+    <h2>Load burst <span class="muted">(many orders at once, from this browser)</span></h2>
+    <div class="launch-row">
+      <label for="burst-n">Orders</label>
+      <select id="burst-n"><option>20</option><option selected>50</option><option>100</option><option>200</option></select>
+      <span class="muted">70% happy, 10% card declined, 10% shipping fails, 10% cancelled mid-saga; 10 in flight at a time</span>
+      <button id="burst-go">Start burst</button>
+    </div>
+    <div class="bar" aria-hidden="true"><span id="burst-bar"></span></div>
+    <p class="hint" id="burst-msg" aria-live="polite">Places orders against the SKU "BURST" and times each saga as this page sees it finish. For the full correctness check across all five databases, run <code>npm run bench</code>.</p>
+    <dl class="burst-result" id="burst-result" hidden></dl>
   </section>
 
   <main class="grid">
@@ -80,7 +100,7 @@
   </main>
 
   <footer class="foot">
-    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code>
+    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> (with per-step latency) · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code>
   </footer>
 </body>
 </html>
