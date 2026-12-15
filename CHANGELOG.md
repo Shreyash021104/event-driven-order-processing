@@ -8,6 +8,18 @@ below are what has landed on `main` since 1.0.0.
 ## [Unreleased]
 
 ### Added
+- `npm run bench`: load test with cross-database invariant checks. Places a mix of
+  happy, declined, shipping-failure and cancelled orders (plus duplicate
+  deliveries) at a chosen concurrency, reports throughput and end-to-end and
+  per-step latency, then verifies stock, payments and shipments across all five
+  databases. Exits 1 on any broken invariant; CI runs it on every pull request.
+- `GET /stats` now includes p50/p95 per saga step (`steps.inventory`,
+  `steps.payment`, `steps.shipping`), shown as a strip on the dashboard.
+- Dashboard "Load burst" panel: 20 to 200 orders from the browser with throughput,
+  time-to-finish and outcomes. New seeded SKU `BURST` so bursts never use up the
+  demo stock.
+- `npm run test:db`: Postgres race tests that force each interleaving of a forward
+  step and its compensation with two real transactions.
 - Dead-letter queue inspection, replay and discard: `GET /dead-letters`,
   `GET /dead-letters/:queue`, `POST /dead-letters/:queue/replay`,
   `POST /dead-letters/:queue/discard`, and a Dead letters panel and tile on the
@@ -19,6 +31,13 @@ below are what has landed on `main` since 1.0.0.
 - Saga step deadlines, customer cancellation and tombstoned compensations.
 
 ### Fixed
+- A compensation running at the same moment as its forward step could be lost.
+  Release, refund and recall updated "the row if it exists" (blind to the other
+  transaction's uncommitted insert) and then wrote a tombstone with
+  `ON CONFLICT DO NOTHING`, which silently did nothing once that insert committed.
+  Seen in the bench as a leaked unit of stock and a dispatched shipment for a
+  cancelled order; the same pattern could leave a cancelled order charged. Forward
+  steps and compensations now both insert first and the loser re-reads the row.
 - Retries were republished to the topic exchange, so every service subscribed to
   that event received the retry. They now go back to the failing queue only.
 - A message dead-lettered by one service was copied into every subscriber's

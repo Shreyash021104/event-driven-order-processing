@@ -74,6 +74,74 @@ back, the same thing the RabbitMQ management UI's "Get messages" does; a replay 
 the dead copy only after the broker confirms the replayed copy, so a crash can
 duplicate a message (consumers are idempotent) but never lose one.
 
+## Load test it, and prove it stays correct: `npm run bench`
+
+Most saga demos show one order at a time. Races only show up when hundreds of orders,
+cancellations and duplicate deliveries overlap. With the services running:
+
+```bash
+npm run bench                                   # 200 orders, 20 at a time, mixed scenarios
+npm run bench -- --orders 300 --concurrency 50 --stock 50 --mix happy=80,cancel=20   # oversell test
+npm run bench -- --help                         # every option
+```
+
+The bench seeds a SKU that belongs to that run only, places a mix of orders (happy,
+card declined, shipping fails, customer cancels while the saga runs), delivers 5% of
+the `order.created` events a **second** time with the same event id, waits for every
+saga to finish, and reports throughput plus end-to-end and **per-step** latency from
+the services' own timestamps. Then it reads all five databases and checks the
+promises a saga makes, re-checking until compensations settle:
+
+| Invariant | What it catches |
+|---|---|
+| Stock is never oversold, and every unit is accounted for (seeded - sold = available) | Double reservations, leaked or lost stock |
+| Only completed orders keep their stock | A failed or cancelled order still holding units |
+| Every completed order was charged exactly its total; nobody is charged for an order that did not complete | Missing refunds, double or wrong charges |
+| Every completed order shipped; nothing ships for an order that did not complete | A parcel sent for a cancelled order |
+| Every order finished, and ended the way its scenario should | Stuck sagas, and overload (orders missing their step deadline) |
+
+It exits 1 if any invariant breaks, so CI runs it on every pull request and puts the
+report in the job summary. A full sample report from a real run is in
+[docs/bench-sample.md](docs/bench-sample.md). On one 2-vCPU, 7 GB machine with all
+five services, RabbitMQ and Postgres local (`SAGA_STEP_TIMEOUT_MS=4000`):
+
+- 200 orders at client concurrency 20: about 80 to 110 orders finished per second
+  across six runs, end-to-end p50 about 1.1 to 1.4 s and p95 about 1.5 to 1.8 s, with
+  compensations settled about 1 s after the last order finished.
+- Oversell test, 300 buyers for 50 units: 48 sold, 192 refused for lack of stock, 58
+  cancelled, 2 units left (released by cancellations after the others had already
+  been refused). Never 51.
+- Where the time goes: the inventory step (p50 about 1 s) is mostly waiting for the
+  outbox relays, which poll every 250 ms and publish at most 50 rows per poll, a
+  ceiling of 200 events per second per service by construction. At concurrency 50
+  with 60% cancellations (each cancel sends three compensations), 260 of 1,500
+  orders across three runs missed the 4 s inventory deadline; the relay ceiling is
+  the most likely cause (not yet profiled). Every consistency invariant still held: each of those orders was
+  compensated correctly.
+
+**What it found on its first run.** The bench broke on its very first run (default mix):
+one unit of stock leaked in 200 orders, and in another run a cancelled order's
+parcel stayed dispatched. The cause was the same race in all three participants. A
+compensation (release, refund, recall) that ran at the same moment as its forward
+step updated "the row if it exists", which cannot see the other transaction's
+uncommitted insert, then wrote a tombstone with `ON CONFLICT DO NOTHING`, which
+waited for that insert to commit and then silently did nothing. Now both sides
+insert first and let the primary key decide who was first; the loser reads the
+committed row again and acts on it (`services/inventory/src/stock.ts`,
+`services/payment/src/ledger.ts`, `services/shipping/src/shipments.ts`). Fourteen
+Postgres tests (`npm run test:db`) force each interleaving with two real
+transactions, and the three race tests fail against the old code.
+
+The dashboard has a lighter version: **Load burst** places 20 to 200 orders from your
+browser (10 in flight) and shows throughput, time to finish and outcomes as the live
+feed reports them, and the stats strip shows p50/p95 for each saga step.
+
+<p align="center">
+  <img src="docs/load-burst.png" alt="Load burst panel: 50 orders placed and finished, 51.1 orders per second, p50 644 ms and p95 848 ms to finish, outcomes 35 happy completed, 5 payment failed, 5 shipping failed, 5 cancel cancelled" width="100%" />
+  <br>
+  <em>Real screenshot of a 50-order burst on the same machine.</em>
+</p>
+
 ## How this compares
 
 | Alternative | What you get there | What this repo adds |
@@ -271,7 +339,7 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | `POST /orders/:id/cancel` | Cancel an in-flight order (optional `reason`). `202` with `previousStatus`; `409` if it already completed, failed or was cancelled; `404` if unknown. |
 | `GET /events/stream` | Every saga transition, pushed live as Server-Sent Events (`event: saga`, `id` = saga log id). Resumes from `Last-Event-ID` or `?after=<id>`. At most `FEED_MAX_CLIENTS` (100) open streams, then `503`. |
 | `GET /events?after=<id>&limit=<n>` | The same feed as JSON pages; `next` is the cursor for the following call. `?latest=<n>` returns the newest n. |
-| `GET /stats?hours=24` | Saga health for orders placed in the window: counts per status, completion time p50/p95/max, failures per step, compensations, timeouts and late answers ignored. |
+| `GET /stats?hours=24` | Saga health for orders placed in the window: counts per status, completion time p50/p95/max, p50/p95 for each step (`steps.inventory`, `steps.payment`, `steps.shipping`), failures per step, compensations, timeouts and late answers ignored. |
 | `GET /dead-letters` | Messages waiting in each service's dead-letter queue (`order-saga`, `inventory`, `payment`, `shipping`, `notification`). |
 | `GET /dead-letters/:queue?limit=20` | Up to 100 parked messages, oldest first: `messageId`, event, order, reason, attempts, when it was parked, replay count and the body as text. Messages stay in the queue. |
 | `POST /dead-letters/:queue/replay` | Body `{"messageIds": [...]}` or `{"all": true}` (up to 500). Sends them back to that service with a fresh retry budget; returns `replayed` and `notFound`. |
@@ -295,9 +363,11 @@ The saga test drives the whole running system and asserts all four behaviors —
 mocks, real RabbitMQ, real per-service databases:
 
 ```bash
-npm run test:unit  # validation + saga state machine, no infrastructure needed
+npm run test:unit  # validation, saga state machine, bench logic; no infrastructure needed
+npm run migrate && npm run test:db  # Postgres race tests: reserve/release, charge/refund, dispatch/recall
 SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all five services, 4s step deadline
 npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
+npm run bench      # load test + cross-database invariant checks (see above)
 ```
 
 It runs 79 checks across 13 scenarios: (1) happy path reaches `completed`; (2) payment
@@ -384,15 +454,17 @@ pick the `order-service`, and you'll see one trace spanning order → inventory 
   (`SAGA_WATCHDOG_INTERVAL_MS`). At high volume you'd schedule a delayed message per
   step instead (RabbitMQ delayed exchange, or a workflow engine's timers), so a
   deadline costs nothing until it fires.
-- **The outbox relay polls.** Fine at this scale; at high throughput you'd switch to
+- **The outbox relay polls.** Every 250 ms, 50 rows at a time: a ceiling of 200
+  events per second per service, and the biggest share of each step's latency in
+  `npm run bench`. A `NOTIFY` wake-up would cut the wait; at high throughput you'd switch to
   Postgres logical replication (change-data-capture, e.g. Debezium) so events publish
   the instant they're committed rather than on a poll interval.
 - **The live feed fans out from each order-service replica.** Every replica
   `LISTEN`s and serves its own browsers, which is fine for an operator dashboard. For
   thousands of viewers you'd put the stream behind a dedicated push service and
   stop hitting the orders database per notification.
-- **Dead-letter queues are inspected manually.** A real system needs alerting on DLQ
-  depth and tooling to replay dead-lettered messages after a fix.
+- **Dead-letter queues have no alerting yet.** Inspection and replay exist (above); a
+  real system also pages someone when a dead-letter queue grows.
 
 ## License
 

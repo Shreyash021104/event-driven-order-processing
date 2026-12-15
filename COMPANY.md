@@ -24,20 +24,20 @@ Run by Claude acting as the leadership team for Shreyash Patange. Updated after 
 
 ## Business model
 
-Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured this run: full integration suite runs in about 40 seconds on one machine with a 4s step timeout.
+Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured (2026-12-15, one 2-vCPU, 7 GB machine, everything local): `npm run bench` finishes 80 to 110 orders per second at client concurrency 20 with end-to-end p50 about 1.1 to 1.4 s; the full integration suite runs in about 33 s with a 4 s step timeout. Capacity ceiling by construction: each service's outbox relay publishes at most 200 events per second (50 rows every 250 ms).
 
-## Status (updated 2026-12-14 14:10 IST)
+## Status (updated 2026-12-15 06:10 IST)
 
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | Failures are now visible and recoverable from the dashboard | 0 users; not launched |
-| CPO | Dead letters: see why a message failed, replay or discard it in two clicks | No one-command quick start verified on a clean machine |
-| CTO | 42 unit + 79 integration checks; retry and DLQ fan-out bugs fixed; OpenTelemetry JS 3.0 | PR #2 (outbox relay duplicate publish across replicas) still open |
-| CISO | `npm audit`: 0 vulnerabilities; replay limited to 5 known queues, text-only bodies | Dashboard and dead-letter endpoints have no auth; must stay off on exposed deployments |
-| COO | CHANGELOG.md started; CI green | No tagged release; 6 Dependabot PRs waiting, #7 superseded |
-| CMO | Second real screenshot (dead letters) in README | No LAUNCH.md, no homepage |
-| CFO | $0 running cost; replay uses plain AMQP, no management plugin needed | No throughput benchmark yet |
-| GC | MIT; new OTel packages are Apache-2.0 like the old ones | Name is generic; no trademark clearance |
+| CEO | The core promise (no charge, stock or shipment for a failed order) is now checked under load on every PR | 0 users; not launched |
+| CPO | Load burst panel and per-step latency on the dashboard | No one-command quick start verified on a clean machine |
+| CTO | 55 unit + 14 Postgres race + 79 integration checks + bench invariants in CI; compensation race fixed in 3 services | Outbox relay is the latency bottleneck; fix waits on PR #2 |
+| CISO | `npm audit`: 0; burst is browser-only, no server-side load path | Dashboard and write endpoints have no auth |
+| COO | Bench runs in CI and writes its report to the job summary | No tagged release; 6 Dependabot PRs and PR #2 waiting |
+| CMO | Real numbers and a third real screenshot in README | No LAUNCH.md, no homepage |
+| CFO | Throughput and latency measured and published | Relay ceiling of 200 events/s per service limits any "scale" claim |
+| GC | MIT; CODE_OF_CONDUCT.md links the Contributor Covenant 2.1 | Name is generic; no trademark clearance |
 
 ## Roadmap (prioritized)
 
@@ -47,29 +47,30 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 4. [x] OpenTelemetry JS 3.0 upgrade, 8 moderate advisories to 0 (supersedes Dependabot #7) [CTO/CISO] (2026-12-14)
 5. [x] Dead-letter queue inspection, replay and discard in the API and dashboard, plus the retry/DLQ fan-out fix [CPO/CTO] (2026-12-14)
 6. [ ] One-command quick start that opens the dashboard, verified on a clean machine [COO/CPO]
-7. [ ] Tagged v1.1.0 release (CHANGELOG.md started 2026-12-14) [COO] (next)
-8. [ ] Measured throughput and p95 completion time under load, published in README [CFO/CTO]
+7. [ ] Tagged v1.1.0 release (CHANGELOG.md started 2026-12-14) [COO] (next, with item 6)
+8. [x] `npm run bench`: load test with cross-database invariant checks in CI, measured numbers in README, per-step latency in `/stats`, dashboard Load burst; fixed the compensation-vs-forward-step race in inventory, payment and shipping [CFO/CTO] (2026-12-15)
 9. [ ] Merge the outbox relay lock fix (Shreyash's PR #2) [CTO, needs Shreyash]
 10. [ ] Delayed-message deadlines (RabbitMQ delayed exchange) as an alternative to polling, with a benchmark [CTO]
 11. [ ] Order read model: per-customer order history endpoint built from events [CPO]
 12. [ ] Optional auth for the dashboard and write endpoints (token or basic auth) so it can run exposed [CISO]
 13. [ ] LAUNCH.md drafts and awesome-list submissions, using the dashboard screenshot [CMO]
-14. [ ] CODE_OF_CONDUCT.md and 3-5 good first issues [COO/GC]
+14. [ ] 3-5 good first issues (CODE_OF_CONDUCT.md done 2026-12-15) [COO/GC]
 15. [ ] Dead-letter alerting: a `/stats` field and a webhook when a DLQ grows past a threshold [CTO/COO]
+16. [ ] Outbox relay wake-up (`NOTIFY` on insert) and larger batches, measured with `npm run bench` (after Shreyash decides PR #2) [CTO/CFO]
 
-## Launch readiness checklist (5 of 13)
+## Launch readiness checklist (6 of 13)
 
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
-- [ ] CI green on every PR [CTO/COO] (green on ours; Dependabot #7 is superseded by the OTel 3.0 upgrade and should be closed)
+- [ ] CI green on every PR [CTO/COO] (green on ours, now including race tests and the bench; Dependabot PRs untested by us)
 - [ ] One-command quick start that works on a clean machine, free no-key path [CPO/COO] (`docker compose up --build` exists, not verified: Docker Hub unreachable from the build sandbox)
 - [x] README as landing page with real demo and comparison vs alternatives [CPO/CMO] (2026-12-10: real dashboard screenshot, comparison table with sources)
 - [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities)
 - [x] Branch protection on main requiring CI status checks only [CISO/COO] (`build-and-test` required, 0 reviews; PRs merged under it)
-- [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, good first issues [COO/CMO] (CONTRIBUTING and templates done; Code of Conduct and good first issues missing)
+- [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, good first issues [COO/CMO] (all done except good first issues)
 - [ ] Semver tagged release with CHANGELOG.md [COO] (CHANGELOG.md exists; no tag yet)
 - [ ] Package or container publishing workflow prepared [COO]
-- [ ] Cost and business model section with measured numbers [CFO] (cost stated, live feed measured; throughput not measured)
+- [x] Cost and business model section with measured numbers [CFO] (2026-12-15: throughput, latency and relay ceiling measured with `npm run bench`)
 - [ ] Repo description, homepage and topics set [CMO] (description and 8 topics set; homepage missing)
 - [ ] LAUNCH.md drafted [CMO]
 
@@ -77,12 +78,17 @@ Launch ready: **no**.
 
 ## Open decisions for Shreyash
 
-- Merge or close PR #2 (outbox relay lock fix). It fixes a real duplicate-publish bug.
+- Merge or close PR #2 (outbox relay lock fix). It fixes a real duplicate-publish bug, and the bench shows the relay is the biggest share of step latency; the follow-up wake-up fix touches the same function.
 - Enable private vulnerability reporting (Settings, Security) so SECURITY.md's instructions work.
 - Homepage URL for the repo (none set).
-- Close Dependabot #7 (OpenTelemetry group): superseded by the OpenTelemetry JS 3.0 upgrade on 2026-12-14. Review the other six (#4, #5, #6, #8, #9, #10); #4 (Node 26 image) and #9 (TypeScript 7) are majors.
+- Review the six open Dependabot PRs (#4, #5, #6, #8, #9, #10); #4 (Node 26 image) and #9 (TypeScript 7) are majors.
 
 ## Sources
+
+- Microsoft, Saga distributed transactions (no isolation, lost updates, dirty reads): https://learn.microsoft.com/sr-latn-rs/azure/architecture/reference-architectures/saga/saga
+- Temporal omes load generator (load only, no business invariant checks described): https://github.com/temporalio/omes
+- dev.to, Testing sagas with real failure scenarios: https://dev.to/pedrop3/testing-sagas-with-real-failure-scenarios-mog
+- Contributor Covenant 2.1: https://www.contributor-covenant.org/version/2/1/code_of_conduct/
 
 - RabbitMQ, Dead Letter Exchanges (dead-lettered messages keep their original routing keys): https://www.rabbitmq.com/docs/dlx
 - OpenTelemetry, JavaScript SDK 3.0 announcement: https://opentelemetry.io/blog/2026/otel-js-sdk-3-0/
@@ -106,3 +112,4 @@ Launch ready: **no**.
 - 2026-12-09 22:10: First leadership meeting. Shipped saga step deadlines, customer cancellation and tombstoned compensations, bundled with input validation, a stock-leak fix and dependency/CI security hygiene. CMO's live dashboard is next. Minutes: [meetings/2026-12-09-2210.md](meetings/2026-12-09-2210.md)
 - 2026-12-10 14:10: Second leadership meeting. Shipped the live saga dashboard (SSE push from Postgres LISTEN/NOTIFY, `/stats`, per-step timelines, scenario buttons, cancel), bundled with CSP and an off switch, a protobufjs audit fix, issue/PR templates and a README comparison table. CTO wanted the OpenTelemetry 2.x upgrade first; it is next. Minutes: [meetings/2026-12-10-1410.md](meetings/2026-12-10-1410.md)
 - 2026-12-14 14:10: Third leadership meeting. Shipped dead-letter inspection, replay and discard (API, dashboard panel, timeline entries, `faults.crash`), built on a CTO correctness fix: retries and dead letters no longer fan out to every subscriber. Bundled the OpenTelemetry JS 3.0 upgrade (audit 8 to 0), CHANGELOG.md and a second real screenshot. Minutes: [meetings/2026-12-14-1410.md](meetings/2026-12-14-1410.md)
+- 2026-12-15 06:10: Fourth meeting. Shipped `npm run bench` (CFO/CTO): load test plus nine cross-database invariant checks, run in CI, per-step latency in `/stats`, dashboard Load burst. Its first run found a compensation race (leaked stock, a shipped cancelled order); fixed in inventory, payment and shipping with 14 Postgres race tests. CPO (read model) and CISO (auth) were outweighed. Minutes: [meetings/2026-12-15-0610.md](meetings/2026-12-15-0610.md)
