@@ -6,7 +6,7 @@
 // instead, so this is mainly for local (non-Docker) setup.
 import pg from "pg";
 
-const DATABASES = ["orders_svc", "inventory_svc", "payment_svc", "shipping_svc", "notification_svc"];
+const DATABASES = ["orders_svc", "inventory_svc", "payment_svc", "shipping_svc", "notification_svc", "tracking_svc"];
 const adminUrl = process.env.ADMIN_DATABASE_URL ?? "postgres://localhost:5432/postgres";
 
 async function main() {

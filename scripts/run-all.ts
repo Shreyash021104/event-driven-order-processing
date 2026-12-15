@@ -1,4 +1,4 @@
-// Dev convenience: run all five services as separate child processes with a
+// Dev convenience: run all six services as separate child processes with a
 // single command, each with its own DATABASE_URL. In production each of
 // these would be its own deployment; this just saves opening five terminals.
 import { spawn } from "node:child_process";
@@ -14,6 +14,7 @@ const services: Array<{ name: string; dir: string; env: Record<string, string> }
   { name: "payment", dir: "services/payment", env: { DATABASE_URL: dbUrl("payment_svc") } },
   { name: "shipping", dir: "services/shipping", env: { DATABASE_URL: dbUrl("shipping_svc") } },
   { name: "notification", dir: "services/notification", env: { DATABASE_URL: dbUrl("notification_svc") } },
+  { name: "tracking", dir: "services/tracking", env: { DATABASE_URL: dbUrl("tracking_svc"), PORT: "4100" } },
 ];
 
 function dbUrl(db: string): string {

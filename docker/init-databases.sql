@@ -5,3 +5,4 @@ CREATE DATABASE inventory_svc;
 CREATE DATABASE payment_svc;
 CREATE DATABASE shipping_svc;
 CREATE DATABASE notification_svc;
+CREATE DATABASE tracking_svc;

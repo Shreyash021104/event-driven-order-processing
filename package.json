@@ -1,7 +1,7 @@
 {
   "name": "event-driven-orders",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "MIT",
   "engines": {
     "node": ">=22.15.0"
@@ -12,19 +12,20 @@
     "services/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p services/order/tsconfig.json && tsc --noEmit -p services/inventory/tsconfig.json && tsc --noEmit -p services/payment/tsconfig.json && tsc --noEmit -p services/shipping/tsconfig.json && tsc --noEmit -p services/notification/tsconfig.json && tsc --noEmit -p scripts/tsconfig.json",
+    "typecheck": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p services/order/tsconfig.json && tsc --noEmit -p services/inventory/tsconfig.json && tsc --noEmit -p services/payment/tsconfig.json && tsc --noEmit -p services/shipping/tsconfig.json && tsc --noEmit -p services/notification/tsconfig.json && tsc --noEmit -p services/tracking/tsconfig.json && tsc --noEmit -p scripts/tsconfig.json",
     "migrate": "tsx scripts/migrate.ts",
     "start:order": "tsx services/order/src/index.ts",
     "start:inventory": "tsx services/inventory/src/index.ts",
     "start:payment": "tsx services/payment/src/index.ts",
     "start:shipping": "tsx services/shipping/src/index.ts",
     "start:notification": "tsx services/notification/src/index.ts",
+    "start:tracking": "tsx services/tracking/src/index.ts",
     "dev": "tsx scripts/run-all.ts",
     "demo": "tsx scripts/demo.ts",
     "test:saga": "tsx scripts/saga-test.ts",
     "bench": "tsx scripts/bench.ts",
-    "test:unit": "tsx --test shared/test/*.test.ts services/order/test/*.test.ts scripts/test/*.test.ts",
-    "test:db": "tsx --test --test-concurrency=1 services/inventory/test/*.test.ts services/payment/test/*.test.ts services/shipping/test/*.test.ts"
+    "test:unit": "tsx --test shared/test/*.test.ts services/order/test/*.test.ts services/tracking/test/projection.test.ts scripts/test/*.test.ts",
+    "test:db": "tsx --test --test-concurrency=1 services/inventory/test/*.test.ts services/payment/test/*.test.ts services/shipping/test/*.test.ts services/tracking/test/store.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

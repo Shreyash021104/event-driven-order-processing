@@ -1,7 +1,7 @@
 # The whole system, one command: `docker compose up --build`
 #
-# Brings up RabbitMQ, Postgres (with all five per-service databases created),
-# Jaeger (for the distributed traces), and the five services wired together.
+# Brings up RabbitMQ, Postgres (with all six per-service databases created),
+# Jaeger (for the distributed traces), and the six services wired together.
 # Then place an order against http://localhost:4000 and watch it flow — and
 # open Jaeger at http://localhost:16686 to see one order's trace span across
 # every service.
@@ -91,3 +91,14 @@ services:
     environment:
       <<: *service-env
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/notification_svc
+
+  # Customer order tracking (CQRS read model), customer page at http://localhost:4100/
+  tracking:
+    <<: *service-base
+    command: ["npx", "tsx", "services/tracking/src/index.ts"]
+    ports:
+      - "4100:4100"
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/tracking_svc
+      PORT: "4100"

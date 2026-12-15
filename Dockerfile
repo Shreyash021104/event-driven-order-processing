@@ -1,4 +1,4 @@
-# One image for all five services (a monorepo) — each container runs a
+# One image for all six services (a monorepo) — each container runs a
 # different service via its start command in docker-compose. git isn't
 # needed at runtime; tsx runs the TypeScript directly.
 FROM node:22-slim
@@ -12,6 +12,7 @@ COPY services/inventory/package.json ./services/inventory/
 COPY services/payment/package.json ./services/payment/
 COPY services/shipping/package.json ./services/shipping/
 COPY services/notification/package.json ./services/notification/
+COPY services/tracking/package.json ./services/tracking/
 RUN npm install
 
 COPY . .

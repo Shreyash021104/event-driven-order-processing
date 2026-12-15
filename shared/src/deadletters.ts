@@ -15,7 +15,7 @@ import { deadLetterQueueOf, openChannel, openConfirmChannel } from "./bus.js";
  */
 
 /** Every queue a service in this system consumes from. Requests naming any other queue are refused. */
-export const SERVICE_QUEUES = ["order-saga", "inventory", "payment", "shipping", "notification"] as const;
+export const SERVICE_QUEUES = ["order-saga", "inventory", "payment", "shipping", "notification", "tracking"] as const;
 export type ServiceQueue = (typeof SERVICE_QUEUES)[number];
 
 export const isServiceQueue = (q: unknown): q is ServiceQueue =>
