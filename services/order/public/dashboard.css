@@ -50,6 +50,12 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 code { font-family: var(--mono); font-size: 12px; }
 
 .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+.top-right { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.access { font-size: 12px; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+.access:empty { display: none; }
+.access-ok { background: var(--info-bg); color: var(--info); }
+.access-open { background: var(--warn-bg); color: var(--warn); }
+.signout { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
 .conn { font-size: 12px; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
 .conn-live { background: var(--ok-bg); color: var(--ok); }
 .conn-wait { background: var(--warn-bg); color: var(--warn); }

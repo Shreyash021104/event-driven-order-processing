@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operator sign-in</title>
+  <link rel="stylesheet" href="login.css">
+  <script src="login.js" defer></script>
+</head>
+<body>
+  <main class="card">
+    <h1>Operator sign-in</h1>
+    <p class="sub">The saga dashboard shows customer emails and can cancel orders and replay dead letters, so this service asks for its operator token.</p>
+    <form id="form" novalidate>
+      <label for="token">Operator token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" maxlength="512" required autofocus>
+      <button id="go" type="submit">Sign in</button>
+    </form>
+    <p class="msg" id="msg" role="alert" aria-live="assertive"></p>
+    <p class="hint">The token is the value of <code>OPERATOR_TOKEN</code> the service was started with. Sessions last 12 hours; changing the token signs everyone out.</p>
+  </main>
+</body>
+</html>

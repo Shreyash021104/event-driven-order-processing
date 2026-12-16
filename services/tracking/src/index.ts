@@ -1,5 +1,5 @@
 import express from "express";
-import { createPool, initTracing, subscribe, withEventSpan, type EventName } from "@shared/core";
+import { createPool, initTracing, operatorAuthFromEnv, subscribe, withEventSpan, type EventName } from "@shared/core";
 import { fileURLToPath } from "node:url";
 import { moneySummary, TERMINAL_STATUSES, type OrderView } from "./projection.js";
 import {
@@ -25,8 +25,11 @@ initTracing("tracking-service");
 const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://localhost:5432/tracking_svc";
 const pool = createPool(DATABASE_URL);
 // Operator endpoints (list a customer's orders, projection status, rebuild)
-// share the dashboard's switch: on for local use, off where strangers can reach it.
-const adminEnabled = process.env.DASHBOARD_ENABLED !== "false";
+// use the same access control as the order service: open for local use,
+// OPERATOR_TOKEN to require a token, DASHBOARD_ENABLED=false to switch off.
+// The customer page and POST /track are always public.
+const auth = operatorAuthFromEnv();
+const adminEnabled = auth.mode !== "off";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 
 /** Every event that changes what a customer should see, including the saga's compensation commands. */
@@ -124,6 +127,8 @@ async function main() {
 
   // --- Operator endpoints -------------------------------------------------
   if (adminEnabled) {
+    const operator = auth.require();
+    app.use(["/customers", "/projection"], operator);
     app.get("/customers/:email/orders", async (req, res) => {
       if (!isEmail(req.params.email)) {
         res.status(400).json({ error: "not a valid email address" });
@@ -159,7 +164,7 @@ async function main() {
   }
 
   const port = Number(process.env.PORT ?? 4100);
-  app.listen(port, () => console.log(`[tracking] read model + customer page on :${port}`));
+  app.listen(port, () => console.log(`[tracking] read model + customer page on :${port}; ${auth.describe()}`));
 }
 
 main().catch((err) => {

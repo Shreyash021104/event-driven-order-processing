@@ -9,6 +9,7 @@ import {
   env,
   initTracing,
   isUuid,
+  operatorAuthFromEnv,
   startOutboxRelay,
   subscribe,
   getTracer,
@@ -28,12 +29,18 @@ const STATUSES = ["pending", "stock_reserved", "paid", "completed", "failed", "c
 
 initTracing("order-service");
 const pool = createPool(process.env.DATABASE_URL);
-// The dashboard is a demo and operator tool: it shows customer emails, can
-// place and cancel orders, and can replay or discard dead letters. On by
-// default for local use; set DASHBOARD_ENABLED=false wherever the order
-// service is reachable by strangers (this also turns off /dead-letters).
-const dashboardEnabled = process.env.DASHBOARD_ENABLED !== "false";
+// Operator access (see shared/src/auth.ts). Everything except placing an
+// order and /health is an operator feature: the dashboard, the order list and
+// detail (customer emails), cancel, the event feed, /stats and dead letters.
+//  - default: open, for local use (a warning is logged)
+//  - OPERATOR_TOKEN=<secret>: needs the token (Bearer header, or /login/ in a browser)
+//  - DASHBOARD_ENABLED=false: operator endpoints are switched off (404)
+const auth = operatorAuthFromEnv();
+const dashboardEnabled = auth.mode !== "off";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
+const LOGIN_DIR = fileURLToPath(new URL("../public/login/", import.meta.url));
+const STRICT_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 async function main() {
   await pool.query(ORDER_DDL);
@@ -58,11 +65,32 @@ async function main() {
   );
 
   const app = express();
+  app.disable("x-powered-by");
   app.use(express.json());
+  const operator = auth.require();
 
   app.get("/health", (_req, res) =>
     res.json({ ok: true, service: "order", liveFeed: feed.isListening, feedClients: feed.clientCount })
   );
+
+  // --- Operator sign-in -----------------------------------------------------
+  // The browser signs in once with the token and gets an HttpOnly,
+  // SameSite=Strict session cookie; scripts send `Authorization: Bearer`.
+  app.get("/auth/session", auth.sessionHandler());
+  app.post("/auth/login", auth.loginHandler());
+  app.post("/auth/logout", auth.logoutHandler());
+  if (auth.mode === "token") {
+    app.use(
+      "/login",
+      (_req, res, next) => {
+        res.set({ "Content-Security-Policy": STRICT_CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store" });
+        next();
+      },
+      express.static(LOGIN_DIR, { index: "index.html", fallthrough: false })
+    );
+  } else if (auth.mode === "open") {
+    app.get("/login", (_req, res) => res.redirect(302, "/dashboard/"));
+  }
 
   // --- Live saga dashboard -------------------------------------------------
   // Static files only (no inline script), served with a strict CSP so any
@@ -72,10 +100,10 @@ async function main() {
     app.get("/", (_req, res) => res.redirect(302, "/dashboard/"));
     app.use(
       "/dashboard",
+      auth.require({ page: "/login/" }),
       (_req, res, next) => {
         res.set({
-          "Content-Security-Policy":
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "Content-Security-Policy": STRICT_CSP,
           "X-Content-Type-Options": "nosniff",
           "Referrer-Policy": "no-referrer",
         });
@@ -116,6 +144,7 @@ async function main() {
           .catch((err) => console.error("[order] could not log dead-letter action:", err));
       }
     };
+    app.use("/dead-letters", operator);
     const unknownQueue = (res: express.Response) =>
       res.status(404).json({ error: `unknown queue; expected one of: ${SERVICE_QUEUES.join(", ")}` });
 
@@ -202,6 +231,7 @@ async function main() {
   // Saga transitions as a pollable JSON feed: GET /events?after=<id>&limit=<n>,
   // or GET /events?latest=<n> for the newest n. `next` is the cursor to pass
   // as `after` (or to /events/stream) to continue from there.
+  app.use("/events", operator);
   app.get("/events", async (req, res) => {
     if (req.query.latest !== undefined) {
       const latest = Number(req.query.latest);
@@ -245,7 +275,7 @@ async function main() {
 
   // Saga health: state counts, end-to-end completion p50/p95, failures by step,
   // compensations, timeouts and late answers. GET /stats?hours=24
-  app.get("/stats", async (req, res) => {
+  app.get("/stats", operator, async (req, res) => {
     const hours = parseWindowHours(req.query.hours);
     if (hours === null) {
       res.status(400).json({ error: "hours must be an integer from 1 to 720" });
@@ -263,6 +293,12 @@ async function main() {
       return;
     }
     const { items: lines, customerEmail, totalCents, faults } = result.value;
+    // Fault injection makes services fail or hang on purpose: a demo tool,
+    // so only operators may use it once the service is secured or exposed.
+    if (faults !== undefined && !auth.isOperator(req)) {
+      res.status(403).json({ error: "faults are an operator-only demo feature; sign in or send the operator token" });
+      return;
+    }
 
     // Start a root span for the whole order so every downstream service's
     // work stitches under one trace.
@@ -302,7 +338,7 @@ async function main() {
     span.end();
   });
 
-  app.get("/orders/:id", async (req, res) => {
+  app.get("/orders/:id", operator, async (req, res) => {
     if (!isUuid(req.params.id)) {
       res.status(404).json({ error: "order not found" });
       return;
@@ -326,12 +362,12 @@ async function main() {
   // saga marks it cancelled and sends every compensation (cancel shipping,
   // refund, release stock); each participant undoes what it did, or refuses
   // the step if it hasn't run yet. 409 if the order already finished.
-  app.post("/orders/:id/cancel", async (req, res) => {
+  app.post("/orders/:id/cancel", operator, async (req, res) => {
     if (!isUuid(req.params.id)) {
       res.status(404).json({ error: "order not found" });
       return;
     }
-    const rawReason = (req.body ?? {}).reason;
+    const rawReason = ((req.body ?? {}) as Record<string, unknown>).reason as string | undefined;
     if (rawReason !== undefined && (typeof rawReason !== "string" || rawReason.length > 200)) {
       res.status(400).json({ error: "reason must be a string of at most 200 characters" });
       return;
@@ -363,7 +399,7 @@ async function main() {
     }
   });
 
-  app.get("/orders", async (req, res) => {
+  app.get("/orders", operator, async (req, res) => {
     const status = req.query.status;
     if (status !== undefined && (typeof status !== "string" || !STATUSES.includes(status))) {
       res.status(400).json({ error: `status must be one of: ${STATUSES.join(", ")}` });
@@ -380,7 +416,7 @@ async function main() {
 
   const port = Number(process.env.PORT ?? 4000);
   app.listen(port, () =>
-    console.log(`[order] HTTP + saga on :${port} (step timeout ${env.sagaStepTimeoutMs}ms)`)
+    console.log(`[order] HTTP + saga on :${port} (step timeout ${env.sagaStepTimeoutMs}ms); ${auth.describe()}`)
   );
 }
 

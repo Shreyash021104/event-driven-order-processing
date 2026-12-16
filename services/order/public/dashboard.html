@@ -13,7 +13,11 @@
       <h1>Saga dashboard</h1>
       <p class="sub">Every order's saga, live from the order service. Launch a scenario and watch it run, fail, compensate or time out.</p>
     </div>
-    <span id="conn" class="conn conn-wait" role="status">connecting</span>
+    <div class="top-right">
+      <span id="access" class="access" role="status"></span>
+      <span id="conn" class="conn conn-wait" role="status">connecting</span>
+      <button id="signout" class="signout" type="button" hidden>Sign out</button>
+    </div>
   </header>
 
   <section class="tiles" aria-label="Saga health, last 24 hours">
@@ -100,7 +104,7 @@
   </main>
 
   <footer class="foot">
-    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> (with per-step latency) · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code>
+    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> (with per-step latency) · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code> · operator endpoints take <code>Authorization: Bearer $OPERATOR_TOKEN</code> when it is set
   </footer>
 </body>
 </html>
