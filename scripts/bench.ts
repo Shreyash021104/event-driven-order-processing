@@ -20,6 +20,7 @@
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { connect as pgConnect } from "./_pg.js";
+import { authFetch as fetch } from "./_auth.js";
 import { connect as busConnect, closeBus, publishEvent, type Event } from "@shared/core";
 import {
   USAGE,

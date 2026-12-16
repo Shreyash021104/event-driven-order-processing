@@ -23,6 +23,12 @@ before disclosing it publicly.
 - The `docker-compose.yml` credentials (`postgres` / `postgres`) and the open RabbitMQ
   and Postgres ports are for local development only. Do not expose this stack to the
   internet as is.
-- The `faults` field on `POST /orders` deliberately makes a service fail or hang. It is
-  a demo and test affordance; disable or remove it before using this code for anything
-  real.
+- Operator endpoints (dashboard, order list and detail, cancel, event feed, `/stats`,
+  dead letters, tracking history and rebuild) are open by default for local use. Before
+  anyone else can reach the services, set `OPERATOR_TOKEN` (16+ characters, for example
+  `openssl rand -hex 32`) or `DASHBOARD_ENABLED=false`. See "Put it on the internet
+  safely" in the README for how the token, session cookie, CSRF check and rate limit work.
+- The `faults` field on `POST /orders` deliberately makes a service fail or hang. With
+  `OPERATOR_TOKEN` set only operators may use it, and `DASHBOARD_ENABLED=false` refuses
+  it; remove it before using this code for anything real.
+- One shared operator token, no per-user accounts: anyone with the token is a full operator.

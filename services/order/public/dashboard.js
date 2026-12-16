@@ -55,6 +55,11 @@
   async function api(path, init) {
     const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, init));
     const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      // Session expired or the token was rotated: back to sign-in.
+      location.replace("/login/");
+      throw new Error("operator sign-in required");
+    }
     if (!res.ok) {
       const detail = Array.isArray(body.details) ? ": " + body.details.join("; ") : "";
       throw new Error((body.error || "HTTP " + res.status) + detail);
@@ -251,6 +256,8 @@
       // EventSource retries by itself and sends Last-Event-ID on reconnect.
       setConn(es.readyState === EventSource.CLOSED ? "down" : "wait", es.readyState === EventSource.CLOSED ? "disconnected" : "reconnecting");
       if (es.readyState === EventSource.CLOSED) {
+        // A closed stream can also mean the session ended; checkSession redirects if so.
+        checkSession();
         // Gave up (e.g. a 503 when the server is full): start again later from the newest id we saw.
         const last = [...seenEvents].reduce((a, b) => (BigInt(a) >= BigInt(b) ? a : b), cursor);
         setTimeout(() => connect(last), 5000);
@@ -535,7 +542,42 @@
     }
   }
 
+  // ---- operator session ----
+  // With OPERATOR_TOKEN set, the page shows who is signed in and a sign-out
+  // button. In open mode it says so, because the page is then public.
+  async function checkSession() {
+    try {
+      const s = await (await fetch("/auth/session", { headers: { Accept: "application/json" } })).json();
+      if (s.mode === "token" && !s.authenticated) location.replace("/login/");
+      return s;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function setupSession() {
+    const s = await checkSession();
+    const badge = $("access");
+    if (!s || !badge) return;
+    if (s.mode === "token") {
+      badge.textContent = "operator signed in";
+      badge.className = "access access-ok";
+      const out = $("signout");
+      out.hidden = false;
+      out.addEventListener("click", async () => {
+        out.disabled = true;
+        await fetch("/auth/logout", { method: "POST" }).catch(() => {});
+        location.replace("/login/");
+      });
+    } else {
+      badge.textContent = "open: no OPERATOR_TOKEN set";
+      badge.className = "access access-open";
+      badge.title = "Anyone who can reach this port can use this dashboard. Set OPERATOR_TOKEN before exposing it.";
+    }
+  }
+
   async function init() {
+    setupSession();
     buildLauncher();
     $("burst-go").addEventListener("click", () => runBurst());
     $("status-filter").addEventListener("change", () => loadOrders().catch(() => {}));

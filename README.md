@@ -39,10 +39,62 @@ Postgres connection and about 2 MB of memory in a local measurement), fetches th
 notified rows and pushes them to browsers as Server-Sent Events. If a browser drops,
 it reconnects with `Last-Event-ID` and gets exactly the steps it missed.
 
-The dashboard shows customer emails and can place and cancel orders. It is on by
-default for local use; set `DASHBOARD_ENABLED=false` anywhere strangers can reach the
-order service. It is served with a strict Content-Security-Policy (no inline script)
-and renders all data as text, so a hostile cancel reason cannot run as code.
+The dashboard shows customer emails and can place and cancel orders. It is served
+with a strict Content-Security-Policy (no inline script) and renders all data as text,
+so a hostile cancel reason cannot run as code. Who may use it is covered next.
+
+## Put it on the internet safely: operator sign-in
+
+Everything an operator does (the dashboard, order list and detail, cancel, the live
+feed, `/stats`, dead-letter replay, fault injection, and the tracking service's
+order history, projection status and rebuild) sits behind one switch. Customers can
+always place an order and track it.
+
+| How you start it | Operator endpoints | Use it for |
+|---|---|---|
+| nothing set (default) | open to anyone who can reach the port; both services log a warning | your laptop |
+| `OPERATOR_TOKEN=$(openssl rand -hex 32)` | need the token: `Authorization: Bearer <token>`, or sign in once at `/login/` in a browser | a hosted demo, a shared box |
+| `DASHBOARD_ENABLED=false` | gone (`404`), fault injection refused | customer-facing only |
+
+<p align="center">
+  <img src="docs/login.png" alt="Operator sign-in page: a password field for the operator token, a Sign in button and the message 'wrong operator token' after a bad attempt" width="60%" />
+  <br>
+  <em>Real screenshot: <code>http://localhost:4000/</code> with <code>OPERATOR_TOKEN</code> set, after one wrong attempt.</em>
+</p>
+
+```bash
+export OPERATOR_TOKEN=$(openssl rand -hex 32)
+npm run dev                                  # both services: "operator endpoints need OPERATOR_TOKEN"
+curl -i localhost:4000/stats                 # 401, WWW-Authenticate: Bearer realm="operator"
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" localhost:4000/stats   # 200
+npm run test:saga                            # the scripts send the token for you
+```
+
+How it works:
+
+1. The token is compared in constant time (both sides are SHA-256 hashed, then
+   `crypto.timingSafeEqual`), so response time does not reveal how much of a guess
+   was right. Tokens shorter than 16 characters are refused at startup.
+2. Signing in at `/login/` sets a cookie `edop_operator=<expiry>.<HMAC-SHA256(token, expiry)>`,
+   `HttpOnly` (page scripts cannot read it), `SameSite=Strict`, 12 hours, `Secure` on
+   HTTPS or with `COOKIE_SECURE=true`. It never contains the token. Sessions are
+   stateless, so any number of replicas accept them, and changing the token signs
+   everyone out.
+3. Cookie-authenticated writes must come from the same origin: the gate checks
+   `Sec-Fetch-Site`, then `Origin` against `Host`, as the
+   [OWASP CSRF cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+   recommends on top of SameSite. Bearer requests are not affected (a browser never
+   adds that header on its own).
+4. Ten bad credentials from one IP within a minute get `429` with `Retry-After` until
+   the minute is over. A missing credential is not counted, so a page loading before
+   sign-in does not lock anyone out.
+5. Before this change, `DASHBOARD_ENABLED=false` hid the dashboard but left
+   `GET /orders` (50 recent customer emails), `GET /orders/:id`, cancel, the event
+   feed, `/stats` and `faults` open. They are now all behind the same switch.
+
+Limits: one shared token, no per-person accounts or audit trail of who did what; the
+failure counter lives in each replica's memory. Behind a reverse proxy, set Express
+`trust proxy` (not done here) or every client shares the proxy's IP for rate limiting.
 
 ## When a message keeps failing: dead letters you can replay
 
@@ -190,8 +242,9 @@ How it works:
 Privacy: the lookup is a `POST` with the order id and email, so the email never lands
 in a URL, a server log or browser history; an unknown order and a wrong email get the
 identical `404`. The page is served with a strict CSP and renders all data as text.
-The operator endpoints (a customer's order list, projection status, rebuild) are off
-when `DASHBOARD_ENABLED=false`.
+The operator endpoints (a customer's order list, projection status, rebuild) follow
+the same operator sign-in as the order service: open by default, token with
+`OPERATOR_TOKEN`, off with `DASHBOARD_ENABLED=false`.
 
 What it costs, measured on the same 2-vCPU machine (all six services, RabbitMQ and
 Postgres on it):
@@ -410,7 +463,7 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 
 | Method and path | What it does |
 |---|---|
-| `POST /orders` | Place an order. Body: `customerEmail`, `items[]` of `{sku, quantity, unitPriceCents}`, optional `faults`. Returns `201` with `id`, `totalCents`, `deadlineAt`; `400` with a `details` list naming every invalid field. |
+| `POST /orders` | Public. Place an order. Body: `customerEmail`, `items[]` of `{sku, quantity, unitPriceCents}`, optional `faults` (operator only: `403` otherwise when a token is set or the dashboard is off). Returns `201` with `id`, `totalCents`, `deadlineAt`; `400` with a `details` list naming every invalid field. |
 | `GET /orders/:id` | Order status, `failed_step`, `failure_reason`, `deadline_at`, the full saga log, and a `timeline` with time since placed, time per step and each step's kind (`forward`, `failure`, `compensation`, `ignored`, `operator`). |
 | `GET /orders?status=failed` | Latest 50 orders, optionally filtered by `pending`, `stock_reserved`, `paid`, `completed`, `failed` or `cancelled`. |
 | `POST /orders/:id/cancel` | Cancel an in-flight order (optional `reason`). `202` with `previousStatus`; `409` if it already completed, failed or was cancelled; `404` if unknown. |
@@ -425,7 +478,13 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | `GET :4100/customers/:email/orders?limit=20` | Tracking service, operator. A customer's orders, newest first. |
 | `GET :4100/projection` | Tracking service, operator. Read model version, order and event counts, lag p50/p95/max over 5 minutes, last rebuild. |
 | `POST :4100/projection/rebuild` | Tracking service, operator. Rebuild the read model from its journal without downtime; `409` if one is running. |
-| `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). `DASHBOARD_ENABLED=false` turns off the dashboard and the `/dead-letters` endpoints. |
+| `GET /dashboard/` | The live saga dashboard (`GET /` redirects here). With `OPERATOR_TOKEN` set, redirects to `/login/` until you sign in. |
+| `POST /auth/login` | Body `{"token": "..."}`. Sets the operator session cookie; `401` for a wrong token, `429` after 10 failures a minute, `403` from another site. Only with `OPERATOR_TOKEN`. |
+| `POST /auth/logout`, `GET /auth/session` | Clear the cookie; report `{mode, authenticated}` (`mode` is `open`, `token` or `off`). |
+
+Every row except `POST /orders`, `POST :4100/track` and `/health` is an operator
+endpoint: with `OPERATOR_TOKEN` set it needs `Authorization: Bearer <token>` or the
+session cookie, and with `DASHBOARD_ENABLED=false` it answers `404`.
 
 Validation is strict on purpose: quantities must be whole numbers from 1 to 10,000,
 prices whole cents from 0, SKUs unique per order. Before this, a negative quantity

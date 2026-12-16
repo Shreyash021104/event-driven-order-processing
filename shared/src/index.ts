@@ -7,3 +7,4 @@ export * from "./outbox.js";
 export * from "./tracing.js";
 export * from "./validation.js";
 export * from "./deadletters.js";
+export * from "./auth.js";
