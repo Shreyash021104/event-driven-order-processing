@@ -26,6 +26,12 @@
 //                           each order's status, charge, refund and tracking
 //                           number from events alone; lookups need the right
 //                           email; a rebuild reproduces it exactly
+//  15. Operator access    — with OPERATOR_TOKEN set (CI sets it): operator
+//                           endpoints on both services refuse anonymous and
+//                           wrong-token requests, the dashboard redirects to
+//                           sign-in, a session cookie works, a cross-site write
+//                           with that cookie is refused, faults are
+//                           operator-only, and customer endpoints stay public
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -34,6 +40,7 @@
 // Usage: npm run test:saga
 
 import { connect as pgConnect } from "./_pg.js";
+import { authFetch as fetch, operatorToken } from "./_auth.js";
 import { connect as busConnect, publishEvent, makeEvent, closeBus, EXCHANGE } from "@shared/core";
 
 const ORDER_URL = process.env.ORDER_URL ?? "http://localhost:4000";
@@ -563,6 +570,98 @@ async function main() {
   const page14 = await fetch(`${TRACKING_URL}/track/`);
   const csp14 = page14.headers.get("content-security-policy") ?? "";
   check("customer page is served with a strict CSP", page14.status === 200 && csp14.includes("script-src 'self'") && !csp14.includes("unsafe"));
+
+  // ---- 15. Operator access ----
+  console.log("\n15. Operator access");
+  const raw = globalThis.fetch;
+  const session = await raw(`${ORDER_URL}/auth/session`).then((r) => r.json());
+  if (!operatorToken) {
+    check("without OPERATOR_TOKEN the services run open (and say so)", session.mode === "open" && session.authenticated === true, JSON.stringify(session));
+    console.log("  (set OPERATOR_TOKEN on the services and this script to run the access checks)");
+  } else {
+    check("auth mode is token", session.mode === "token" && session.authenticated === false, JSON.stringify(session));
+    const anon: Array<[string, string, string?]> = [
+      ["GET", "/orders"],
+      ["GET", `/orders/${o14}`],
+      ["POST", `/orders/${o14}/cancel`, "{}"],
+      ["GET", "/events?latest=1"],
+      ["GET", "/events/stream"],
+      ["GET", "/stats"],
+      ["GET", "/dead-letters"],
+      ["POST", "/dead-letters/payment/replay", '{"all":true}'],
+    ];
+    for (const [method, path, body] of anon) {
+      const r = await raw(`${ORDER_URL}${path}`, { method, body, headers: { "Content-Type": "application/json" } });
+      check(`anonymous ${method} ${path.replace(o14, ":id")} is 401`, r.status === 401 && (r.headers.get("www-authenticate") ?? "").startsWith("Bearer"), `got ${r.status}`);
+      await r.body?.cancel();
+    }
+    const wrong = await raw(`${ORDER_URL}/stats`, { headers: { Authorization: "Bearer not-the-token-at-all" } });
+    check("wrong Bearer token is 401", wrong.status === 401);
+    const dash = await raw(`${ORDER_URL}/dashboard/`, { redirect: "manual" });
+    check("anonymous dashboard redirects to /login/", dash.status === 302 && dash.headers.get("location") === "/login/", `got ${dash.status}`);
+    const loginPage = await raw(`${ORDER_URL}/login/`);
+    const loginCsp = loginPage.headers.get("content-security-policy") ?? "";
+    check("sign-in page is public with a strict CSP", loginPage.status === 200 && loginCsp.includes("script-src 'self'") && !loginCsp.includes("unsafe"));
+
+    // Customer endpoints stay public.
+    const pub = await raw(`${ORDER_URL}/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerEmail: "anon15@example.com", items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 100 }] }),
+    });
+    const pubBody = await pub.json();
+    check("anonymous customer can still place an order", pub.status === 201 && typeof pubBody.id === "string", `got ${pub.status}`);
+    const faulty = await raw(`${ORDER_URL}/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerEmail: "anon15@example.com", items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 100 }], faults: { stall: "payment" } }),
+    });
+    check("anonymous fault injection is 403", faulty.status === 403, `got ${faulty.status}`);
+    const t15 = await raw(`${TRACKING_URL}/track`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: o14, email: email14 }),
+    });
+    check("customer tracking lookup stays public", t15.status === 200, `got ${t15.status}`);
+
+    // Browser sign-in: wrong token, then the right one -> session cookie.
+    const badLogin = await raw(`${ORDER_URL}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: "wrong-token-123456" }) });
+    check("sign-in with a wrong token is 401", badLogin.status === 401);
+    const login = await raw(`${ORDER_URL}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: operatorToken }) });
+    const setCookie = login.headers.get("set-cookie") ?? "";
+    check("sign-in sets an HttpOnly SameSite=Strict cookie", login.status === 200 && /HttpOnly/i.test(setCookie) && /SameSite=Strict/i.test(setCookie), setCookie);
+    const cookie = setCookie.split(";")[0];
+    const withCookie = await raw(`${ORDER_URL}/stats`, { headers: { Cookie: cookie } });
+    check("session cookie opens /stats", withCookie.status === 200);
+    const dashCookie = await raw(`${ORDER_URL}/dashboard/`, { headers: { Cookie: cookie }, redirect: "manual" });
+    check("session cookie opens the dashboard", dashCookie.status === 200);
+    const me = await raw(`${ORDER_URL}/auth/session`, { headers: { Cookie: cookie } }).then((r) => r.json());
+    check("/auth/session reports signed in", me.authenticated === true);
+
+    const csrf = await raw(`${ORDER_URL}/orders/${pubBody.id}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+      body: "{}",
+    });
+    check("cross-site cancel riding on the cookie is 403", csrf.status === 403, `got ${csrf.status}`);
+    const sameSite = await raw(`${ORDER_URL}/orders/${pubBody.id}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, Origin: ORDER_URL, "Sec-Fetch-Site": "same-origin" },
+      body: JSON.stringify({ reason: "operator cancel in test 15" }),
+    });
+    check("same-origin cancel with the cookie works", sameSite.status === 202 || sameSite.status === 409, `got ${sameSite.status}`);
+
+    const tamperedCookie = cookie.replace(/.$/, (c) => (c === "A" ? "B" : "A"));
+    check("a tampered session cookie is 401", (await raw(`${ORDER_URL}/stats`, { headers: { Cookie: tamperedCookie } })).status === 401);
+    const logout = await raw(`${ORDER_URL}/auth/logout`, { method: "POST", headers: { Cookie: cookie } });
+    check("sign-out clears the cookie", logout.status === 200 && /Max-Age=0/.test(logout.headers.get("set-cookie") ?? ""));
+
+    // Tracking operator endpoints use the same token.
+    check("anonymous tracking /projection is 401", (await raw(`${TRACKING_URL}/projection`)).status === 401);
+    check("anonymous tracking order history is 401", (await raw(`${TRACKING_URL}/customers/${encodeURIComponent(email14)}/orders`)).status === 401);
+    check("anonymous rebuild is 401", (await raw(`${TRACKING_URL}/projection/rebuild`, { method: "POST" })).status === 401);
+    check("Bearer token opens tracking /projection", (await fetch(`${TRACKING_URL}/projection`)).status === 200);
+  }
 
   await inventory.end();
   await payment.end();

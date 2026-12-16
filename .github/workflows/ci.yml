@@ -48,6 +48,10 @@ jobs:
       DB_TRACKING_SVC: postgres://postgres:postgres@localhost:5432/tracking_svc
       # Short saga step deadline so the timeout scenarios finish in seconds.
       SAGA_STEP_TIMEOUT_MS: "4000"
+      # Run the whole suite with operator sign-in on, so every test and the bench
+      # go through the auth gate and scenario 15 checks the refusals. A throwaway
+      # value for CI only, not a secret.
+      OPERATOR_TOKEN: ci-operator-token-not-a-secret-0001
 
     steps:
       - uses: actions/checkout@v4
@@ -87,7 +91,7 @@ jobs:
             sleep 2
           done
 
-      - name: Run the saga, deadline, cancel and idempotency integration test
+      - name: Run the saga, deadline, cancel, idempotency and operator access integration test
         run: npm run test:saga
 
       - name: Load test with cross-database and read model invariant checks (fails on any broken invariant)

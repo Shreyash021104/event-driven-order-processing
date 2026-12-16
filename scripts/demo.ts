@@ -4,6 +4,8 @@
 //
 // Usage: npm run demo   (services must be running: npm run dev)
 
+import { authFetch as fetch } from "./_auth.js";
+
 const ORDER_URL = process.env.ORDER_URL ?? "http://localhost:4000";
 
 const TERMINAL = ["completed", "failed", "cancelled"];
