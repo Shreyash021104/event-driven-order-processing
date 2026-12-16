@@ -17,6 +17,9 @@ x-service-base: &service-base
   environment: &service-env
     RABBIT_URL: amqp://rabbitmq:5672
     OTLP_ENDPOINT: http://jaeger:4318
+    # Empty = open operator endpoints (local use). `OPERATOR_TOKEN=... docker compose up`
+    # requires sign-in on the dashboard and a Bearer token on operator APIs.
+    OPERATOR_TOKEN: ${OPERATOR_TOKEN:-}
 
 services:
   rabbitmq:

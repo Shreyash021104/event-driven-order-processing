@@ -26,18 +26,18 @@ Run by Claude acting as the leadership team for Shreyash Patange. Updated after 
 
 Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured (2026-12-15, one 2-vCPU, 7 GB machine, everything local): with five services `npm run bench` finished 80 to 110 orders per second at client concurrency 20 with end-to-end p50 about 1.1 to 1.4 s; the full integration suite runs in about 33 s with a 4 s step timeout. Capacity ceiling by construction: each service's outbox relay publishes at most 200 events per second (50 rows every 250 ms). With the sixth service (tracking read model) on the same two CPUs: 63 to 71 orders per second (79 to 81 with it stopped, same session), read model lag p50 184 ms / p95 244 ms at about 3 orders/s and p95 1.6 s during a bench, full rebuild of 1,113 orders in 629 ms.
 
-## Status (updated 2026-12-15 22:10 IST)
+## Status (updated 2026-12-16 14:10 IST)
 
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | First customer-facing capability shipped: order tracking page built from events | 0 users; not launched |
-| CPO | Customers can see status, charge, refund, tracking number and history by order id + email | No one-command quick start verified on a clean machine |
-| CTO | 68 unit + 24 Postgres + 95 integration checks + 10 bench invariants (incl. read model agreement) in CI | Outbox relay polling is now the latency floor for six consumers; fix waits on PR #2 |
-| CISO | Tracking lookup is POST, needs id + email, identical 404s; strict CSP; `npm audit`: 0 | Dashboard and write endpoints still have no auth; needed before any hosted demo |
-| COO | v1.1.0 cut in CHANGELOG; tag and release blocked for automation (HTTP 403), needs Shreyash | Quick start unverified (no Docker daemon in the build sandbox); 6 Dependabot PRs and PR #2 waiting |
-| CMO | LAUNCH.md drafted; fourth real screenshot (tracking page) | Subreddit rules and awesome-list sections not verified; no homepage |
-| CFO | Read model cost measured: about 15 to 20% throughput on two shared CPUs, lag published | Every extra consumer adds outbox poll waits; no batching yet |
-| GC | MIT; no new dependencies; lookup designed to avoid leaking emails or order existence | Name is generic; no trademark clearance |
+| CEO | Operator sign-in shipped: the stack can now be exposed without leaking emails or allowing anonymous cancels | 0 users; no hosted demo yet |
+| CPO | Customers place and track orders; operators sign in at `/login/` | Customers still cannot cancel their own order |
+| CTO | 84 unit + 24 Postgres + 123 integration checks + 10 bench invariants, all run in CI with a token set | Outbox relay polling is the latency floor; fix waits on PR #2 |
+| CISO | Token, HMAC session cookie, CSRF check, 429 on guessing; `DASHBOARD_ENABLED=false` leak closed | One shared token, no per-user accounts or audit trail |
+| COO | CI exercises the secured mode end to end; compose passes `OPERATOR_TOKEN` | Quick start unverified (Docker Hub refused from the build sandbox); v1.1.0 release needs Shreyash |
+| CMO | Fifth real screenshot (sign-in page); a hosted demo is now safe to set up | No homepage or hosted demo link for LAUNCH.md |
+| CFO | Anonymous fault injection refused when secured, so a public demo cannot be made to hang for free | Hosting cost not yet measured |
+| GC | MIT; no new dependencies; customer emails no longer reachable anonymously in token or off mode | Name is generic; no trademark clearance |
 
 ## Roadmap (prioritized)
 
@@ -52,13 +52,15 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 9. [ ] Merge the outbox relay lock fix (Shreyash's PR #2) [CTO, needs Shreyash]
 10. [ ] Delayed-message deadlines (RabbitMQ delayed exchange) as an alternative to polling, with a benchmark [CTO]
 11. [x] Order tracking read model: tracking service, customer page, order history, lag and blue/green rebuild, bench invariant [CPO/CTO] (2026-12-15)
-12. [ ] Optional auth for the dashboard and write endpoints (token or basic auth) so it can run exposed [CISO]
+12. [x] Operator sign-in for the dashboard and every operator endpoint (token, browser session, CSRF and brute-force protection), and the `DASHBOARD_ENABLED=false` leak fixed [CISO] (2026-12-16)
 13. [ ] LAUNCH.md drafts (done 2026-12-15) and awesome-list submissions (sections still to verify) [CMO]
 14. [ ] 3-5 good first issues (CODE_OF_CONDUCT.md done 2026-12-15) [COO/GC]
 15. [ ] Dead-letter alerting: a `/stats` field and a webhook when a DLQ grows past a threshold [CTO/COO]
 16. [ ] Outbox relay wake-up (`NOTIFY` on insert) and larger batches, measured with `npm run bench` (after Shreyash decides PR #2) [CTO/CFO]
 17. [ ] Read model backfill from the services' outbox tables (orders placed before tracking started are missing) and batched event apply [CTO/CFO]
-18. [ ] Customer notifications with real content: tracking number and refund amount in the notification service's messages, from the read model [CPO]
+18. [ ] Customer self-service cancel from the tracking page (order id + email), built on the operator gate [CPO] (next)
+19. [ ] Hosted public demo with `OPERATOR_TOKEN` set, linked as the repo homepage and from LAUNCH.md [CMO/COO, needs Shreyash for hosting]
+20. [ ] Customer notifications with real content: tracking number and refund amount in the notification service's messages, from the read model [CPO]
 
 ## Launch readiness checklist (7 of 13)
 
@@ -67,7 +69,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 - [ ] CI green on every PR [CTO/COO] (green on ours, now including race tests and the bench; Dependabot PRs untested by us)
 - [ ] One-command quick start that works on a clean machine, free no-key path [CPO/COO] (`docker compose up --build` exists, not verified: Docker Hub unreachable from the build sandbox)
 - [x] README as landing page with real demo and comparison vs alternatives [CPO/CMO] (2026-12-10: real dashboard screenshot, comparison table with sources)
-- [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities)
+- [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities; 2026-12-16: operator sign-in, SECURITY.md scope notes updated)
 - [x] Branch protection on main requiring CI status checks only [CISO/COO] (`build-and-test` required, 0 reviews; PRs merged under it)
 - [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates, good first issues [COO/CMO] (all done except good first issues)
 - [ ] Semver tagged release with CHANGELOG.md [COO] (CHANGELOG 1.1.0 ready; tag and release must be created by Shreyash)
@@ -84,11 +86,15 @@ Launch ready: **no**.
 
 - Merge or close PR #2 (outbox relay lock fix). It fixes a real duplicate-publish bug, and the bench shows the relay is the biggest share of step latency; the follow-up wake-up fix touches the same function.
 - Enable private vulnerability reporting (Settings, Security) so SECURITY.md's instructions work.
-- Homepage URL for the repo (none set).
+- Homepage URL for the repo (none set). If you host a demo, set `OPERATOR_TOKEN` there as a secret (for example `openssl rand -hex 32`), never in the repo.
 - Review the six open Dependabot PRs (#4, #5, #6, #8, #9, #10); #4 (Node 26 image) and #9 (TypeScript 7) are majors.
 - Before posting from LAUNCH.md: read r/node and r/javascript rules yourself (not verifiable from the build sandbox) and rewrite each draft in your own words.
 
 ## Sources
+
+- OWASP CSRF Prevention Cheat Sheet (SameSite is defense in depth; verify Origin; Sec-Fetch-Site): https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html
+- Temporal Web UI configuration (auth off by default, OIDC only): https://docs.temporal.io/references/web-ui-configuration
+- Cloudflare, Using timingSafeEqual (equality checks stop at the first mismatch): https://developers.cloudflare.com/workers/examples/protect-against-timing-attacks
 
 - microservices.io, CQRS pattern (view database, replication lag): https://microservices.io/patterns/data/cqrs.html
 - Oskar Dudycz, Rebuilding event-driven read models (build in parallel and switch; events during rebuild): https://event-driven.io/pl/rebuilding_event_driven_read_models/
@@ -124,3 +130,4 @@ Launch ready: **no**.
 - 2026-12-14 14:10: Third leadership meeting. Shipped dead-letter inspection, replay and discard (API, dashboard panel, timeline entries, `faults.crash`), built on a CTO correctness fix: retries and dead letters no longer fan out to every subscriber. Bundled the OpenTelemetry JS 3.0 upgrade (audit 8 to 0), CHANGELOG.md and a second real screenshot. Minutes: [meetings/2026-12-14-1410.md](meetings/2026-12-14-1410.md)
 - 2026-12-15 06:10: Fourth meeting. Shipped `npm run bench` (CFO/CTO): load test plus nine cross-database invariant checks, run in CI, per-step latency in `/stats`, dashboard Load burst. Its first run found a compensation race (leaked stock, a shipped cancelled order); fixed in inventory, payment and shipping with 14 Postgres race tests. CPO (read model) and CISO (auth) were outweighed. Minutes: [meetings/2026-12-15-0610.md](meetings/2026-12-15-0610.md)
 - 2026-12-15 22:10: Fifth meeting. Shipped the order tracking read model (CPO, under CTO's correctness conditions): a sixth service that builds one row per order from events, a customer page, lag and blue/green rebuild, and a bench invariant that it agrees with the services. Bundled v1.1.0 (COO) and LAUNCH.md (CMO). CISO's auth and COO's quick start were deferred. Minutes: [meetings/2026-12-15-2210.md](meetings/2026-12-15-2210.md)
+- 2026-12-16 14:10: Sixth meeting. Shipped operator sign-in (CISO): one `OPERATOR_TOKEN` gates every operator endpoint on the order and tracking services, with a `/login/` page, HMAC session cookie, CSRF check and 429 on guessing. Fixed a leak found in the meeting: `DASHBOARD_ENABLED=false` left the order list (emails), cancel, feed, stats and fault injection open. CI now runs everything secured. CPO's self-service cancel is next. Minutes: [meetings/2026-12-16-1410.md](meetings/2026-12-16-1410.md)

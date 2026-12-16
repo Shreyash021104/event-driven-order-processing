@@ -6,6 +6,25 @@ All notable changes to this project. The format follows
 
 ## [Unreleased]
 
+### Added
+- Operator sign-in. Set `OPERATOR_TOKEN` and every operator endpoint on the order and
+  tracking services needs `Authorization: Bearer <token>` or a browser session from
+  the new `/login/` page (HttpOnly, SameSite=Strict, HMAC-signed, 12 hours). Constant
+  time token comparison, a same-origin check on cookie-authenticated writes, and `429`
+  after 10 bad credentials per IP per minute. `GET /auth/session`, `POST /auth/login`,
+  `POST /auth/logout`. The dashboard shows who is signed in and a Sign out button, or
+  a warning badge when it is open.
+- Integration scenario 15 (28 checks) and 16 unit tests for the access rules. CI now
+  runs the whole suite, including the bench, with `OPERATOR_TOKEN` set.
+
+### Security
+- `DASHBOARD_ENABLED=false` now really closes the operator surface. Before, it hid
+  the dashboard and dead letters but left `GET /orders` (customer emails),
+  `GET /orders/:id`, `POST /orders/:id/cancel`, `/events`, `/events/stream`, `/stats`
+  and `faults` open to anyone. These now answer `404` (and `faults` `403`) in that mode.
+  If you relied on `GET /orders/:id` with the dashboard off, use the tracking service's
+  `POST /track` or set `OPERATOR_TOKEN` instead.
+
 ## [1.1.0] - 2026-12-15
 
 Everything that landed on `main` since 1.0.0. New: saga deadlines and cancellation,
