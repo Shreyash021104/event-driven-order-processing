@@ -20,6 +20,8 @@ x-service-base: &service-base
     # Empty = open operator endpoints (local use). `OPERATOR_TOKEN=... docker compose up`
     # requires sign-in on the dashboard and a Bearer token on operator APIs.
     OPERATOR_TOKEN: ${OPERATOR_TOKEN:-}
+    # false hides the customer "Cancel this order" button on the tracking page.
+    CUSTOMER_CANCEL: ${CUSTOMER_CANCEL:-true}
 
 services:
   rabbitmq:

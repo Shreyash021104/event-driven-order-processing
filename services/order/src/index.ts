@@ -60,6 +60,8 @@ async function main() {
       "payment.failed",
       "shipping.dispatched",
       "shipping.failed",
+      // Customer self-service cancel, sent by the tracking service.
+      "order.cancel_requested",
     ],
     makeSagaHandler(pool)
   );

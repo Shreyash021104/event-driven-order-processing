@@ -35,6 +35,22 @@
 
       <ol id="r-steps" class="steps" aria-label="Order progress"></ol>
 
+      <p id="r-cancel-state" class="notice" role="status" hidden></p>
+
+      <div id="r-cancel" class="cancel" hidden>
+        <button type="button" id="cancel-open" class="ghost">Cancel this order</button>
+        <form id="cancel-form" class="cancel-form" hidden novalidate>
+          <p>Cancel this order? Anything already charged is refunded and the items are released. This cannot be undone.</p>
+          <label for="cancel-reason">Reason (optional)</label>
+          <input id="cancel-reason" maxlength="200" autocomplete="off" placeholder="e.g. ordered the wrong size">
+          <div class="row">
+            <button type="submit" id="cancel-confirm" class="danger">Yes, cancel order</button>
+            <button type="button" id="cancel-keep" class="ghost">Keep my order</button>
+          </div>
+        </form>
+        <p id="cancel-msg" class="msg" role="status" aria-live="polite"></p>
+      </div>
+
       <dl class="facts">
         <div><dt>Payment</dt><dd id="r-money"></dd></div>
         <div><dt>Shipment</dt><dd id="r-ship"></dd></div>

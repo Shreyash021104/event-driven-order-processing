@@ -102,10 +102,85 @@ function render(v) {
       return li;
     })
   );
+  renderCancel(v);
   $("r-fresh").textContent = v.final
     ? `Final. Last update ${ago(v.asOf)}.`
     : `Updating live. Last update ${ago(v.asOf)}; this page reads a copy that can trail the order by about a second.`;
 }
+
+// Self-service cancel: the button shows only while the server says the order
+// can still be cancelled; the notice shows what became of the latest request.
+const CANCEL_NOTICE = {
+  pending: () => "Cancellation requested. We are stopping your order; this page updates when it is done.",
+  done: () => "Cancelled at your request. Anything charged is refunded.",
+  refused: (r) => `We could not cancel this order: ${r.refusal || "it was too late"}.`,
+  overtaken: () => "This order finished before your cancellation request could be handled.",
+};
+
+function renderCancel(v) {
+  const r = v.cancelRequest;
+  const notice = $("r-cancel-state");
+  if (r && CANCEL_NOTICE[r.state]) {
+    notice.hidden = false;
+    notice.textContent = CANCEL_NOTICE[r.state](r);
+    notice.className = `notice n-${r.state === "done" ? "done" : r.state === "refused" || r.state === "overtaken" ? "refused" : "pending"}`;
+  } else {
+    notice.hidden = true;
+  }
+  const box = $("r-cancel");
+  const was = box.hidden;
+  box.hidden = !v.canCancel;
+  if (!v.canCancel || was) {
+    $("cancel-form").hidden = true;
+    $("cancel-open").hidden = false;
+  }
+}
+
+async function sendCancel() {
+  if (!current) return;
+  const msg = $("cancel-msg");
+  const btn = $("cancel-confirm");
+  btn.disabled = true;
+  msg.textContent = "Sending...";
+  let res;
+  try {
+    res = await fetch("/track/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: current.orderId, email: current.email, reason: $("cancel-reason").value.trim() || undefined }),
+    });
+  } catch {
+    msg.textContent = "Could not reach the server. Please try again.";
+    btn.disabled = false;
+    return;
+  }
+  const body = await res.json().catch(() => ({}));
+  btn.disabled = false;
+  if (body.order) render(body.order);
+  if (res.status === 202) {
+    msg.textContent = "";
+    $("cancel-reason").value = "";
+    schedule();
+  } else {
+    msg.textContent = body.error || `Cancel failed (${res.status}).`;
+  }
+}
+
+$("cancel-open").addEventListener("click", () => {
+  $("cancel-open").hidden = true;
+  $("cancel-form").hidden = false;
+  $("cancel-msg").textContent = "";
+  $("cancel-reason").focus();
+});
+$("cancel-keep").addEventListener("click", () => {
+  $("cancel-form").hidden = true;
+  $("cancel-open").hidden = false;
+  $("cancel-open").focus();
+});
+$("cancel-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  sendCancel();
+});
 
 async function lookup() {
   if (!current) return;
@@ -131,7 +206,8 @@ async function lookup() {
   }
   $("form-msg").textContent = "";
   render(body);
-  if (!body.final) schedule();
+  // Keep polling while the order moves, or while a cancel request waits for an answer.
+  if (!body.final || body.cancelRequest?.state === "pending") schedule();
 }
 
 function schedule() {

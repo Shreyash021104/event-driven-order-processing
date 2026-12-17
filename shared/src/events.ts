@@ -17,6 +17,11 @@ export type EventName =
   | "order.completed"
   | "order.failed"
   | "order.cancelled"
+  // Customer self-service cancel (a command and its refusal). The tracking
+  // service sends the request; the order service, which owns the order,
+  // decides. If it can cancel, the usual order.cancelled follows.
+  | "order.cancel_requested"
+  | "order.cancel_rejected"
   // Compensating (rollback) events, emitted by the saga on failure:
   | "inventory.release"
   | "payment.refund"
@@ -61,6 +66,12 @@ export interface EventPayloads {
   "order.completed": Record<string, never>;
   "order.failed": { reason: string; failedStep: string };
   "order.cancelled": { reason: string };
+  // customerEmail is what the customer typed on the tracking page. The order
+  // service checks it against its own record before acting, so a request
+  // only cancels an order whose owner's email it carries.
+  "order.cancel_requested": { customerEmail: string; reason: string };
+  // requestId is the id of the order.cancel_requested event being refused.
+  "order.cancel_rejected": { requestId: string; reason: string; status: string };
   "inventory.release": { reason: string };
   "payment.refund": { reason: string };
   // Sent on timeout or customer cancellation, when the saga can't know

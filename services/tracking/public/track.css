@@ -125,3 +125,14 @@ button {
   .facts { grid-template-columns: 1fr; }
   .steps li { font-size: 11px; }
 }
+
+/* Customer self-service cancel */
+.notice { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 14px; background: var(--info-bg); color: var(--info); }
+.notice.n-done { background: var(--warn-bg); color: var(--warn); }
+.notice.n-refused { background: var(--bad-bg); color: var(--bad); }
+.cancel { margin-top: 14px; }
+.cancel-form { margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.cancel-form p { margin: 0 0 10px; font-size: 14px; }
+.cancel .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+button.danger { background: var(--bad); color: #fff; border: 1px solid var(--bad); }
