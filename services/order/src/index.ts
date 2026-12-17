@@ -23,6 +23,9 @@ import { startDeadlineWatchdog } from "./watchdog.js";
 import { buildTimeline, cursorMax, parseCursor } from "./feed.js";
 import { LiveFeed, fetchFeedAfter, fetchFeedLatest } from "./live.js";
 import { parseWindowHours, sagaStats } from "./stats.js";
+import { alertRulesFromEnv, parseWebhookUrl } from "./alerts.js";
+import { alertsOverview, collectSnapshot, startAlertMonitor, webhookSender } from "./monitor.js";
+import { METRICS_CONTENT_TYPE, buildMetrics, formatMetrics, ordersByStatus } from "./metrics.js";
 import { fileURLToPath } from "node:url";
 
 const STATUSES = ["pending", "stock_reserved", "paid", "completed", "failed", "cancelled"];
@@ -39,6 +42,21 @@ const auth = operatorAuthFromEnv();
 const dashboardEnabled = auth.mode !== "off";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 const LOGIN_DIR = fileURLToPath(new URL("../public/login/", import.meta.url));
+// Alerts (see alerts.ts and monitor.ts). On by default; checks every
+// ALERT_INTERVAL_MS and, when ALERT_WEBHOOK_URL is set, posts each alert that
+// starts firing or resolves (Slack and Mattermost incoming webhooks work as-is).
+// Bad values stop the service at start-up instead of silently never alerting.
+const alertsEnabled = process.env.ALERTS_ENABLED !== "false";
+const alertRules = alertRulesFromEnv();
+const alertWebhook = parseWebhookUrl(process.env.ALERT_WEBHOOK_URL);
+const alertWebhookSecret = process.env.ALERT_WEBHOOK_SECRET || undefined;
+const alertRetryCapMs = (() => {
+  const raw = process.env.ALERT_WEBHOOK_RETRY_MAX_MS;
+  if (raw === undefined || raw === "") return 60_000;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1000) throw new Error("ALERT_WEBHOOK_RETRY_MAX_MS must be a whole number of at least 1000");
+  return Number(raw);
+})();
+const ALERT_MAX_ATTEMPTS = 8;
 const STRICT_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -46,6 +64,22 @@ async function main() {
   await pool.query(ORDER_DDL);
   startOutboxRelay(pool);
   startDeadlineWatchdog(pool);
+  // One instance for the API and the alert monitor, so their broker reads are serialized.
+  const deadLetters = new DeadLetterOps();
+  if (alertsEnabled) {
+    startAlertMonitor(pool, {
+      rules: alertRules,
+      deadLetters: () => deadLetters.summary(),
+      send: alertWebhook ? webhookSender({ url: alertWebhook.url, secret: alertWebhookSecret }) : null,
+      maxAttempts: ALERT_MAX_ATTEMPTS,
+      retryCapMs: alertRetryCapMs,
+    });
+    console.log(
+      `[order] alerts: checking every ${alertRules.intervalMs} ms; webhook ${
+        alertWebhook ? `to ${alertWebhook.host}${alertWebhookSecret ? " (signed)" : " (unsigned: set ALERT_WEBHOOK_SECRET)"}` : "off (set ALERT_WEBHOOK_URL)"
+      }`
+    );
+  }
   const feed = new LiveFeed(pool, { maxClients: Number(process.env.FEED_MAX_CLIENTS ?? 100) || 100 });
   await feed.start();
 
@@ -120,7 +154,6 @@ async function main() {
   // endpoints show how many, what they are and why they failed, and let an
   // operator replay them (after fixing the cause) or discard them.
   if (dashboardEnabled) {
-    const deadLetters = new DeadLetterOps();
     // Record operator actions in each affected order's saga log, so the
     // timeline and live feed show that a message was replayed or discarded.
     // Messages for orders this service does not know about are skipped.
@@ -233,6 +266,48 @@ async function main() {
   // Saga transitions as a pollable JSON feed: GET /events?after=<id>&limit=<n>,
   // or GET /events?latest=<n> for the newest n. `next` is the cursor to pass
   // as `after` (or to /events/stream) to continue from there.
+  // --- Alerts and Prometheus metrics ---------------------------------------
+  if (dashboardEnabled) {
+    // What is wrong right now, what was sent to the webhook, and the rules.
+    // The webhook URL is a secret (it alone lets anyone post to the channel),
+    // so only its host is shown.
+    app.get("/alerts", operator, async (_req, res) => {
+      try {
+        res.json({
+          enabled: alertsEnabled,
+          rules: alertRules,
+          webhook: { configured: alertWebhook !== null, host: alertWebhook?.host ?? null, signed: !!alertWebhookSecret },
+          ...(await alertsOverview(pool)),
+        });
+      } catch (err) {
+        console.error("[order] alerts overview failed:", err);
+        res.status(500).json({ error: "alerts unavailable" });
+      }
+    });
+
+    // Prometheus scrape endpoint. With OPERATOR_TOKEN set, configure the
+    // scrape job with `authorization: { credentials_file: ... }`.
+    app.get("/metrics", operator, async (_req, res) => {
+      try {
+        const [snapshot, byStatus, lastHour, overview] = await Promise.all([
+          collectSnapshot(pool, () => deadLetters.summary(), alertRules),
+          ordersByStatus(pool),
+          sagaStats(pool, 1),
+          alertsOverview(pool),
+        ]);
+        const firingByRule: Record<string, number> = {};
+        for (const a of overview.firing) firingByRule[a.rule] = (firingByRule[a.rule] ?? 0) + 1;
+        // Written with end(), not send(): Express rewrites the Content-Type
+        // parameters of a string body, and the spec shows "version" first.
+        res.writeHead(200, { "Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store" });
+        res.end(formatMetrics(buildMetrics({ ordersByStatus: byStatus, snapshot, lastHour, firingByRule, deliveries: overview.deliveries })));
+      } catch (err) {
+        console.error("[order] metrics failed:", err);
+        res.status(500).type("text/plain").send("metrics unavailable\n");
+      }
+    });
+  }
+
   app.use("/events", operator);
   app.get("/events", async (req, res) => {
     if (req.query.latest !== undefined) {

@@ -38,6 +38,10 @@
 //                           the email and cancels (refund + stock release),
 //                           and the page shows the outcome; shipped orders
 //                           are refused with a reason
+//  17. Alerts + metrics  — a dead letter makes the order service fire a
+//                           critical alert, /metrics shows it in Prometheus
+//                           format, the signed webhook receives "firing", and
+//                           discarding the message resolves it ("resolved")
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -48,12 +52,55 @@
 import { connect as pgConnect } from "./_pg.js";
 import { authFetch as fetch, operatorToken } from "./_auth.js";
 import { connect as busConnect, publishEvent, makeEvent, closeBus, EXCHANGE } from "@shared/core";
+import { createServer, type Server } from "node:http";
+import { verifySignature } from "../services/order/src/alerts.js";
 
 const ORDER_URL = process.env.ORDER_URL ?? "http://localhost:4000";
 const TRACKING_URL = process.env.TRACKING_URL ?? "http://localhost:4100";
 const STEP_TIMEOUT_MS = Number(process.env.SAGA_STEP_TIMEOUT_MS ?? 30000);
 const TERMINAL = ["completed", "failed", "cancelled"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Alert webhook receiver for scenario 17. When the services were started with
+// ALERT_WEBHOOK_URL=http://localhost:<port>/... (CI does), this script listens
+// on that port for the whole run, so every alert the suite causes is received.
+const HOOK_URL = process.env.ALERT_WEBHOOK_URL ? new URL(process.env.ALERT_WEBHOOK_URL) : null;
+const HOOK_SECRET = process.env.ALERT_WEBHOOK_SECRET ?? "";
+const hooks: Array<{ at: number; body: any; raw: string; ts?: string; sig?: string }> = [];
+function startHookReceiver(): Server | null {
+  if (!HOOK_URL || !["localhost", "127.0.0.1"].includes(HOOK_URL.hostname)) return null;
+  const srv = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body: any = null;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        /* recorded as null */
+      }
+      hooks.push({ at: Date.now(), body, raw, ts: req.headers["x-alert-timestamp"] as string, sig: req.headers["x-alert-signature"] as string });
+      res.statusCode = 204;
+      res.end();
+    });
+  });
+  srv.on("error", (err) => {
+    console.error(`cannot start the alert webhook receiver on ${HOOK_URL.host} (${(err as NodeJS.ErrnoException).code}); is something else listening there?`);
+    process.exit(1);
+  });
+  srv.listen(Number(HOOK_URL.port || 80));
+  return srv;
+}
+
+async function waitFor<T>(probe: () => Promise<T | null | undefined | false>, timeoutMs: number): Promise<T | null> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const v = await probe();
+    if (v) return v;
+    await sleep(250);
+  }
+  return null;
+}
 
 async function json(path: string, init?: RequestInit): Promise<{ status: number; body: any }> {
   const res = await fetch(`${ORDER_URL}${path}`, {
@@ -202,6 +249,7 @@ function check(name: string, cond: boolean, detail = "") {
 }
 
 async function main() {
+  const hookServer = startHookReceiver();
   const inventory = pgConnect("inventory_svc");
   const payment = pgConnect("payment_svc");
   const shipping = pgConnect("shipping_svc");
@@ -513,6 +561,15 @@ async function main() {
   })();
   check("unparseable message is parked straight away", junk !== null && /^unparseable message/.test(junk.reason) && junk.attempts === 1);
   check("its body is returned as text", junk?.body === "{this is not json" && junk?.event === null);
+  // The tracking service also consumes inventory.release, so it parks its own
+  // copy in tracking.dead (each queue dead-letters independently). Found by
+  // the dead-letter alert (scenario 17); discard that copy too.
+  const junkTracking = await waitFor(async () => {
+    const { body } = await json("/dead-letters/tracking?limit=100");
+    return body.messages.find((x: any) => x.messageId === junk?.messageId);
+  }, 10000);
+  check("the tracking service's copy is parked in tracking.dead too", junkTracking !== null);
+  await json("/dead-letters/tracking/discard", { method: "POST", body: JSON.stringify({ messageIds: [junk?.messageId] }) });
   const disc = await json("/dead-letters/inventory/discard", { method: "POST", body: JSON.stringify({ messageIds: [junk?.messageId] }) });
   check("discard removes it", disc.status === 200 && disc.body.discarded.includes(junk?.messageId));
   const afterDiscard = await json("/dead-letters/inventory?limit=100");
@@ -594,6 +651,8 @@ async function main() {
       ["GET", "/events/stream"],
       ["GET", "/stats"],
       ["GET", "/dead-letters"],
+      ["GET", "/alerts"],
+      ["GET", "/metrics"],
       ["POST", "/dead-letters/payment/replay", '{"all":true}'],
     ];
     for (const [method, path, body] of anon) {
@@ -747,6 +806,63 @@ async function main() {
     check("a request with the wrong email is refused by the order service", forged.order.status === "paid" && forged.sagaLog.some((l) => l.event_name === "order.cancel_rejected"), forged.order.status);
     await cancel(o16c); // clean up: release its stock
   }
+
+  // --- 17. Alerts and Prometheus metrics ---
+  console.log("\n[17] Alerts (dead letter fires, webhook, metrics, resolve)");
+  const al17 = await json("/alerts");
+  check("GET /alerts answers with rules and webhook status", al17.status === 200 && al17.body.enabled === true && typeof al17.body.rules?.intervalMs === "number", JSON.stringify(al17.body).slice(0, 200));
+  const every17 = Number(al17.body.rules?.intervalMs ?? 15000);
+  const waitAlert = every17 * 3 + 5000;
+  const key17 = "dead_letters:inventory";
+  const firingNow = async () => (await json("/alerts")).body.firing.find((a: any) => a.key === key17);
+
+  // Start from an empty inventory.dead, so the alert's episode is ours.
+  const leftover = await json("/dead-letters/inventory?limit=100");
+  if (leftover.body.messages.length) {
+    await json("/dead-letters/inventory/discard", { method: "POST", body: JSON.stringify({ messageIds: leftover.body.messages.map((m: any) => m.messageId) }) });
+  }
+  check("inventory.dead alert is clear before the test", (await waitFor(async () => !(await firingNow()), waitAlert)) === true);
+
+  const t17 = Date.now();
+  const crash17 = makeEvent("order.created", crypto.randomUUID(), {
+    items: [{ sku: "GADGET", quantity: 1, unitPriceCents: 100 }],
+    customerEmail: "alerts@example.com",
+    totalCents: 100,
+    faults: { crash: "inventory" },
+  });
+  publishEvent(crash17);
+  await waitForDeadLetter("inventory", crash17.id);
+  const fired17 = await waitFor(firingNow, waitAlert);
+  check("a dead letter fires a critical alert", fired17?.severity === "critical" && /waiting in inventory\.dead/.test(fired17?.summary ?? ""), JSON.stringify(fired17));
+
+  const m17 = await fetch(`${ORDER_URL}/metrics`);
+  const text17 = await m17.text();
+  check("GET /metrics is Prometheus text 0.0.4", m17.status === 200 && (m17.headers.get("content-type") ?? "").startsWith("text/plain; version=0.0.4"), `${m17.status} ${m17.headers.get("content-type")}`);
+  const sample = (name: string) => Number((text17.match(new RegExp(`^${name.replace(/[{}"=]/g, (c) => "\\" + c)} (\\S+)$`, "m")) ?? [])[1]);
+  check("metrics show the dead letter", sample('order_service_dead_letters{queue="inventory"}') >= 1, text17.split("\n").filter((l) => l.includes("dead_letters")).join(" | "));
+  check("metrics show the firing alert", sample('order_service_alerts_firing{rule="dead_letters"}') >= 1);
+  check("metrics show the broker is up", sample("order_service_broker_up") === 1);
+  check("metrics show orders by status", sample('order_service_orders{status="completed"}') >= 1);
+
+  if (hookServer) {
+    const hookFor = (status: string) => async () => hooks.find((h) => h.at >= t17 && h.body?.status === status && h.body?.alert?.key === key17);
+    const hf = await waitFor(hookFor("firing"), 20000);
+    check("the webhook receives the firing alert as a Slack-style message", typeof hf?.body?.text === "string" && hf.body.text.startsWith("[FIRING critical] Dead letters:"), JSON.stringify(hf?.body));
+    if (HOOK_SECRET) check("the webhook request is signed", !!hf && verifySignature(HOOK_SECRET, hf.ts, hf.raw, hf.sig));
+  } else {
+    console.log("  (set ALERT_WEBHOOK_URL=http://localhost:<port>/hook on the services and this script to check webhook delivery)");
+  }
+
+  const dead17 = await json("/dead-letters/inventory?limit=100");
+  await json("/dead-letters/inventory/discard", { method: "POST", body: JSON.stringify({ messageIds: dead17.body.messages.map((m: any) => m.messageId) }) });
+  check("discarding the dead letter resolves the alert", (await waitFor(async () => !(await firingNow()), waitAlert)) === true);
+  const recent17 = (await json("/alerts")).body.recent as Array<{ key: string; status: string }>;
+  check("the resolve is in the notification history", recent17.some((n) => n.key === key17 && n.status === "resolved"));
+  if (hookServer) {
+    const hr = await waitFor(async () => hooks.find((h) => h.at >= t17 && h.body?.status === "resolved" && h.body?.alert?.key === key17), 20000);
+    check("the webhook receives the resolve", typeof hr?.body?.text === "string" && hr.body.text.startsWith("[RESOLVED] Dead letters"), JSON.stringify(hr?.body));
+  }
+  hookServer?.close();
 
   await inventory.end();
   await payment.end();

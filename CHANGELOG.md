@@ -7,6 +7,20 @@ All notable changes to this project. The format follows
 ## [Unreleased]
 
 ### Added
+- Alerts and Prometheus metrics. The order service checks the system every
+  `ALERT_INTERVAL_MS` (15 s) for messages in any dead-letter queue, open orders past
+  their saga deadline (watchdog behind), an outbox event older than 30 s, a failure
+  rate of 50% or more over 15 minutes (10+ orders), and RabbitMQ unreachable. Alerts
+  go pending, firing and resolved; firing ones show in a banner at the top of the
+  dashboard and at `GET /alerts`. With `ALERT_WEBHOOK_URL` set, each alert that fires
+  or resolves is POSTed as JSON whose `text` field Slack and Mattermost incoming
+  webhooks display as is, signed with `ALERT_WEBHOOK_SECRET`. Notices are stored in
+  the same transaction as the alert change and sent in order with retries (8 tries,
+  exponential backoff), and only one replica evaluates at a time (advisory lock).
+  `GET /metrics` serves orders by status, dead letters per queue, outbox backlog,
+  orders past deadline, broker up, step and completion latency, and alerts firing in
+  the Prometheus text format, with no new dependency. 19 unit tests, 8 Postgres
+  tests, integration scenario 17 (13 checks) with a real signed webhook receiver.
 - Customer self-service cancel. The tracking page shows "Cancel this order" until the
   order ships; `POST :4100/track/cancel` (order id + email, optional reason). The
   tracking service sends a new `order.cancel_requested` event through its own outbox;
@@ -24,6 +38,12 @@ All notable changes to this project. The format follows
   a warning badge when it is open.
 - Integration scenario 15 (28 checks) and 16 unit tests for the access rules. CI now
   runs the whole suite, including the bench, with `OPERATOR_TOKEN` set.
+
+### Fixed
+- The integration suite left a copy of its deliberately unparseable message in
+  `tracking.dead` on every run (the tracking service also consumes
+  `inventory.release`). Found by the new dead-letter alert on its first run; scenario
+  13 now checks that copy is parked and discards it.
 
 ### Security
 - `DASHBOARD_ENABLED=false` now really closes the operator surface. Before, it hid

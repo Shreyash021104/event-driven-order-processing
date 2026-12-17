@@ -25,7 +25,7 @@
     "test:saga": "tsx scripts/saga-test.ts",
     "bench": "tsx scripts/bench.ts",
     "test:unit": "tsx --test shared/test/*.test.ts services/order/test/*.test.ts services/tracking/test/projection.test.ts scripts/test/*.test.ts",
-    "test:db": "tsx --test --test-concurrency=1 services/inventory/test/*.test.ts services/payment/test/*.test.ts services/shipping/test/*.test.ts services/tracking/test/store.test.ts"
+    "test:db": "tsx --test --test-concurrency=1 services/inventory/test/*.test.ts services/payment/test/*.test.ts services/shipping/test/*.test.ts services/tracking/test/store.test.ts services/order/test/db/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

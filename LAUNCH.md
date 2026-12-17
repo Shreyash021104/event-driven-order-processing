@@ -7,8 +7,10 @@ Every number below comes from a command run on 2026-12-15 on one 2-vCPU, 7 GB ma
 ## Raw facts (verified in this repo)
 
 - Six Node.js + TypeScript services over RabbitMQ, one Postgres database each: order (saga orchestrator), inventory, payment, shipping, notification, tracking (read model).
-- `npm run test:saga`: 95 checks in 14 scenarios against the real running system (hung services, late answers, cancel races, duplicate deliveries, dead-letter replay, read model).
-- `npm run test:unit`: 68 tests. `npm run test:db`: 24 Postgres tests that force race interleavings with two real transactions.
+- `npm run test:saga`: 159 checks in 17 scenarios against the real running system (hung services, late answers, cancel races, duplicate deliveries, dead-letter replay, read model, operator access, customer cancel, alerts with a real signed webhook). Counts as of 2026-12-17.
+- `npm run test:unit`: 111 tests. `npm run test:db`: 37 Postgres tests that force race interleavings with two real transactions.
+- Alerts: a dead letter, an order the deadline watchdog missed, a stuck outbox, a 50% failure rate or RabbitMQ down fires an alert on the dashboard and to a Slack or Mattermost webhook (HMAC signed, retried in order). One check costs 16 ms p50 with 100,000 orders. `GET /metrics` serves Prometheus text without a client library.
+- The alert's first run found a dead letter the project's own test suite had been leaving in `tracking.dead` on every run.
 - `npm run bench`: 200 orders at concurrency 20 finished 63 to 71 orders per second with all six services on the same two CPUs (79 to 81 with the tracking service stopped). Ten invariants checked across five databases after every run.
 - The bench broke on its first run: one unit of stock leaked in 200 orders, and in another run a cancelled order stayed shipped. Cause: a compensation and its forward step running at the same moment (README, "What it found on its first run").
 - Tracking read model lag: p50 184 ms, p95 244 ms at about 3 orders per second; p95 1.6 s under the 200-order bench. A rebuild of 1,113 orders from 7,065 events took 629 ms.
