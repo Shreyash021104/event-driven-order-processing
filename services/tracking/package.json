@@ -6,10 +6,10 @@
   "dependencies": {
     "@shared/core": "1.0.0",
     "express": "^5.1.0",
-    "pg": "^8.13.1"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
-    "@types/pg": "^8.11.10"
+    "@types/pg": "^8.23.1"
   }
 }
