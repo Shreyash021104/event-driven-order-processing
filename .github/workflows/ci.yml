@@ -60,7 +60,7 @@ jobs:
       ALERT_WEBHOOK_RETRY_MAX_MS: "2000"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
