@@ -32,6 +32,12 @@
 //                           sign-in, a session cookie works, a cross-site write
 //                           with that cookie is refused, faults are
 //                           operator-only, and customer endpoints stay public
+//  16. Self-service cancel — a customer cancels their own order from the
+//                           tracking page: the tracking service sends
+//                           order.cancel_requested, the order service checks
+//                           the email and cancels (refund + stock release),
+//                           and the page shows the outcome; shipped orders
+//                           are refused with a reason
 //
 // Scenarios 5-8 need a short step timeout: start the services with
 // SAGA_STEP_TIMEOUT_MS=4000 (CI does). With the 30s default they still pass,
@@ -661,6 +667,85 @@ async function main() {
     check("anonymous tracking order history is 401", (await raw(`${TRACKING_URL}/customers/${encodeURIComponent(email14)}/orders`)).status === 401);
     check("anonymous rebuild is 401", (await raw(`${TRACKING_URL}/projection/rebuild`, { method: "POST" })).status === 401);
     check("Bearer token opens tracking /projection", (await fetch(`${TRACKING_URL}/projection`)).status === 200);
+  }
+
+  // --- 16. Customer self-service cancel from the tracking page ---
+  console.log("\n[16] Customer self-service cancel (tracking page -> order service, over the bus)");
+  {
+    const customerCancel = async (body: unknown, headers: Record<string, string> = {}) => {
+      const res = await fetch(`${TRACKING_URL}/track/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+    const email16 = "Self.Cancel@example.com";
+    const before16 = await stock("GADGET");
+    const o16 = await placeOrder({
+      customerEmail: email16,
+      items: [{ sku: "GADGET", quantity: 1, unitPriceCents: 4200 }],
+      faults: { stall: "shipping" },
+    });
+    await waitForStatus(o16, 10000, ["paid"]);
+    const paidView = await waitForTracked(o16, email16, "paid");
+    check("tracking offers the cancel button for a paid, unshipped order", paidView.canCancel === true);
+
+    check("cancel with the wrong email is 404", (await customerCancel({ orderId: o16, email: "someone@else.com" })).status === 404);
+    check("cancel with a malformed body is 400", (await customerCancel({ orderId: o16, email: "nope" })).status === 400);
+    check("cancel with a too-long reason is 400", (await customerCancel({ orderId: o16, email: email16, reason: "x".repeat(201) })).status === 400);
+    const cross = await customerCancel({ orderId: o16, email: email16 }, { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" });
+    check("cross-site cancel request is 403", cross.status === 403, `got ${cross.status}`);
+
+    const c16 = await customerCancel({ orderId: o16, email: "  self.cancel@EXAMPLE.com ", reason: "found it cheaper" });
+    check("customer cancel accepted (202)", c16.status === 202 && c16.body?.requested === true, `got ${c16.status} ${JSON.stringify(c16.body)?.slice(0, 200)}`);
+    check("page shows the request as pending at once", c16.body?.order?.cancelRequest?.state === "pending" && c16.body?.order?.canCancel === false);
+    const again = await customerCancel({ orderId: o16, email: email16 });
+    check("a second click is 202 without a new request", again.status === 202 && again.body?.requested === false);
+
+    check("order service cancels the order", (await waitForStatus(o16, 10000, ["cancelled"])) === "cancelled");
+    const detail16 = await getOrder(o16);
+    check("order service logged the customer request", detail16.sagaLog.some((l) => l.event_name === "order.cancel_requested" && l.note.includes("found it cheaper")));
+    check("cancel reason marks it as a customer cancel", String(detail16.order.failure_reason).startsWith("customer: found it cheaper"), String(detail16.order.failure_reason));
+    const done16 = await waitForTracked(o16, email16, "cancelled");
+    check("tracking shows the request as done", done16.cancelRequest?.state === "done" && done16.canCancel === false, JSON.stringify(done16.cancelRequest));
+    await sleep(1500);
+    check("stock released", (await stock("GADGET")) === before16, `got ${await stock("GADGET")}, expected ${before16}`);
+    const pay16 = await payment.query("SELECT status FROM payments WHERE order_id=$1", [o16]);
+    check("payment refunded", pay16.rows[0]?.status === "refunded", `got ${pay16.rows[0]?.status}`);
+    const after16 = await track({ orderId: o16, email: email16 });
+    check("page shows the refund", after16.body?.money?.includes("refund"), after16.body?.money);
+    check("cancelling it again is 409", (await customerCancel({ orderId: o16, email: email16 })).status === 409);
+
+    // Shipped (completed) orders are refused by the tracking service with a reason.
+    const email16b = "shipped16@example.com";
+    const o16b = await placeOrder({ customerEmail: email16b, items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 900 }] });
+    await waitForStatus(o16b);
+    await waitForTracked(o16b, email16b, "completed");
+    const late = await customerCancel({ orderId: o16b, email: email16b });
+    check("cancel of a shipped order is 409 with a reason", late.status === 409 && /shipped/.test(late.body?.error ?? ""), `got ${late.status} ${late.body?.error}`);
+
+    // The order service is the authority: a request that reaches it after the
+    // order shipped (the tracking copy was a moment behind) is refused, and
+    // the refusal comes back to the customer's page.
+    const reqEvent = makeEvent("order.cancel_requested", o16b, { customerEmail: email16b, reason: "raced the shipment" });
+    publishEvent(reqEvent);
+    let refused: any = null;
+    for (let i = 0; i < 50 && refused?.cancelRequest?.state !== "refused"; i++) {
+      await sleep(200);
+      refused = (await track({ orderId: o16b, email: email16b })).body;
+    }
+    check("a late request is refused by the order service and shown on the page", refused?.cancelRequest?.state === "refused" && /shipped/.test(refused?.cancelRequest?.refusal ?? ""), JSON.stringify(refused?.cancelRequest));
+    check("the shipped order stays completed", (await getOrder(o16b)).order.status === "completed");
+
+    // A forged request with the wrong email never cancels anything.
+    const o16c = await placeOrder({ customerEmail: "victim16@example.com", items: [{ sku: "WIDGET", quantity: 1, unitPriceCents: 900 }], faults: { stall: "shipping" } });
+    await waitForStatus(o16c, 10000, ["paid"]);
+    publishEvent(makeEvent("order.cancel_requested", o16c, { customerEmail: "attacker@example.com", reason: "forged" }));
+    await sleep(1500);
+    const forged = await getOrder(o16c);
+    check("a request with the wrong email is refused by the order service", forged.order.status === "paid" && forged.sagaLog.some((l) => l.event_name === "order.cancel_rejected"), forged.order.status);
+    await cancel(o16c); // clean up: release its stock
   }
 
   await inventory.end();
