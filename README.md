@@ -13,6 +13,10 @@ from the events alone (a CQRS read model), so it keeps answering even when the
 order, payment or shipping service is down. On that same page customers can **cancel
 their own order** until it ships: the request travels to the order service as an event,
 which checks it and runs the same refund and stock release as any other cancel.
+When something needs a human (a message stuck in a dead-letter queue, an order the
+deadline watchdog missed, events not leaving the outbox, a spike in failures, RabbitMQ
+down) the order service **alerts**: a banner on the dashboard, a signed message to your
+Slack or Mattermost webhook, and Prometheus metrics at `/metrics`.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Orders flowing through the saga: one completes, one fails at payment and releases stock, one fails at shipping and refunds payment plus releases stock" width="100%" />
@@ -130,6 +134,79 @@ to one queue. Inspection uses `basic.get` without acking and then puts the messa
 back, the same thing the RabbitMQ management UI's "Get messages" does; a replay acks
 the dead copy only after the broker confirms the replayed copy, so a crash can
 duplicate a message (consumers are idempotent) but never lose one.
+
+## Know before your customers do: alerts and Prometheus metrics
+
+A dead letter is an order that is stuck until someone acts, but nobody watches a
+dashboard all day. ServicePulse users have asked for exactly this: email or Slack
+when a message fails, and the answer was to write your own handler for its events
+([forum, 2021](https://discuss.particular.net/t/servicepulse-mail-notifications/2854),
+[forum, 2020](https://discuss.particular.net/t/generate-an-alert-email-or-slack-from-endpoint-inactive/1896)).
+Here it is built in. The order service checks every 15 seconds:
+
+| Rule | Fires when | Severity |
+|---|---|---|
+| `dead_letters` | a service's dead-letter queue holds more than `ALERT_DLQ_THRESHOLD` (0) messages; one alert per queue | critical |
+| `orders_past_deadline` | an open order is more than 30 s past its saga deadline, so the watchdog is not keeping up | critical |
+| `broker_unreachable` | RabbitMQ does not answer | critical |
+| `outbox_backlog` | the oldest unpublished outbox event is older than 30 s | warning |
+| `failure_rate` | 50% or more of the orders that finished in the last 15 minutes failed (at least 10 orders) | warning |
+
+<p align="center">
+  <img src="docs/alerts.png" alt="Saga dashboard with a red alert banner: 1 alert firing, critical, Dead letters: 1 message waiting in payment.dead; below it the recent notifications, each marked sent, not delivered, or no webhook" width="100%" />
+  <br>
+  <em>Real screenshot: a crashing payment handler parked a message, the alert fired within a second and was delivered to a local webhook receiver. The history includes the test suite's own runs.</em>
+</p>
+
+Get the messages in Slack or Mattermost by pointing it at an incoming webhook (both
+display the `text` field of the JSON as is):
+
+```bash
+ALERT_WEBHOOK_URL=https://hooks.slack.com/services/... \
+ALERT_WEBHOOK_SECRET=$(openssl rand -hex 32) npm run dev
+# Slack shows: [FIRING critical] Dead letters: 1 message waiting in payment.dead; replay or discard them from the dashboard
+# and later:   [RESOLVED] Dead letters (dead_letters:payment) cleared after 42 s
+```
+
+How it stays correct with retries and several replicas:
+
+- **Each alert has a lifecycle**: pending, then firing (after `ALERT_FOR_MS`, 0 by
+  default), then resolved. A webhook is sent when it fires and when it resolves, not
+  on every check, and a blip that clears before `ALERT_FOR_MS` sends nothing.
+- **One evaluator at a time**: each check runs in a transaction that takes
+  `pg_try_advisory_xact_lock`; with three replicas, the other two skip that tick, so
+  you get one message, not three.
+- **The outbox pattern again**: the notice is inserted in the same transaction as the
+  alert's state change, then a loop sends it. If Slack is down the notice waits and is
+  retried (1 s, 2 s, 4 s ... up to 60 s, 8 tries); a "resolved" never overtakes its
+  own "firing". Receivers can deduplicate on `id`.
+- **Signed**: with `ALERT_WEBHOOK_SECRET`, each request carries `X-Alert-Timestamp`
+  and `X-Alert-Signature: sha256=HMAC("<timestamp>.<body>")`; `verifySignature` in
+  `services/order/src/alerts.ts` is a receiver you can copy.
+
+**Prometheus.** `GET /metrics` serves the
+[text exposition format 0.0.4](https://prometheus.io/docs/instrumenting/exposition_formats/)
+without a client library: `order_service_orders{status}`, `order_service_dead_letters{queue}`,
+`order_service_outbox_unsent`, `order_service_outbox_oldest_unsent_seconds`,
+`order_service_orders_past_deadline`, `order_service_broker_up`,
+`order_service_step_latency_seconds{step,quantile}`,
+`order_service_saga_completion_seconds{quantile}`, `order_service_alerts_firing{rule}`
+and `order_service_alert_notifications{delivery}`. Every value is read from Postgres
+or RabbitMQ at scrape time, so any replica gives the same answer. With
+`OPERATOR_TOKEN` set:
+
+```yaml
+scrape_configs:
+  - job_name: orders
+    static_configs: [{ targets: ["localhost:4000"] }]
+    authorization: { credentials_file: /etc/prometheus/operator-token }
+```
+
+Cost, measured on the 2-vCPU sandbox: one check (four queries, six queue lookups, the
+state update) takes 16 ms p50 / 23 ms p95 with 100,000 orders in the table, every 15 s;
+a `/metrics` scrape takes 37 ms p50 / 86 ms p95. Its first real run found a leftover
+in our own test suite: a copy of a deliberately broken message parked in
+`tracking.dead` on every run, which nobody had noticed.
 
 ## Load test it, and prove it stays correct: `npm run bench`
 
@@ -370,6 +447,7 @@ The saga only undoes what actually happened, in reverse:
 | Databases | PostgreSQL, **one per service** — real service-boundary isolation, no shared schema |
 | Coordination | Saga pattern with compensating transactions (Order Service orchestrates) |
 | Reliability | Idempotent consumers, transactional outbox, retry-with-backoff, dead-letter queue |
+| Operations | Alerts (dashboard banner + signed Slack/Mattermost webhook), Prometheus `/metrics` |
 | Tracing | OpenTelemetry → Jaeger (one distributed trace per order) |
 | Deployment | Docker Compose (RabbitMQ + Postgres + Jaeger + all 5 services) |
 
@@ -521,10 +599,12 @@ button disappears and the endpoint answers `404`.
 | `GET /events/stream` | Every saga transition, pushed live as Server-Sent Events (`event: saga`, `id` = saga log id). Resumes from `Last-Event-ID` or `?after=<id>`. At most `FEED_MAX_CLIENTS` (100) open streams, then `503`. |
 | `GET /events?after=<id>&limit=<n>` | The same feed as JSON pages; `next` is the cursor for the following call. `?latest=<n>` returns the newest n. |
 | `GET /stats?hours=24` | Saga health for orders placed in the window: counts per status, completion time p50/p95/max, p50/p95 for each step (`steps.inventory`, `steps.payment`, `steps.shipping`), failures per step, compensations, timeouts and late answers ignored. |
-| `GET /dead-letters` | Messages waiting in each service's dead-letter queue (`order-saga`, `inventory`, `payment`, `shipping`, `notification`). |
+| `GET /dead-letters` | Messages waiting in each service's dead-letter queue (`order-saga`, `inventory`, `payment`, `shipping`, `notification`, `tracking`). |
 | `GET /dead-letters/:queue?limit=20` | Up to 100 parked messages, oldest first: `messageId`, event, order, reason, attempts, when it was parked, replay count and the body as text. Messages stay in the queue. |
 | `POST /dead-letters/:queue/replay` | Body `{"messageIds": [...]}` or `{"all": true}` (up to 500). Sends them back to that service with a fresh retry budget; returns `replayed` and `notFound`. |
 | `POST /dead-letters/:queue/discard` | Body `{"messageIds": [...]}`. Drops them for good. |
+| `GET /alerts` | Alerts firing and pending (`key`, `rule`, `severity`, `summary`, `value`, `threshold`, `since`), the last 20 notifications with how delivery went (`delivered`, `pending`, `failed`, `off`), the rules in force, and the webhook's host (never its URL). |
+| `GET /metrics` | Prometheus text format 0.0.4 (see above). |
 | `POST :4100/track` | Tracking service. Body `{"orderId", "email"}`. The customer view: `status`, `money`, `chargedCents`, `refundRequested`, `trackingNumber`, `items`, `history`, `final`, `asOf`. `404` for an unknown order or a wrong email (same body). The page is `GET :4100/track/`. |
 | `POST :4100/track/cancel` | Tracking service, public. Body `{"orderId", "email", "reason"?}` (reason up to 200 characters). Asks the order service to cancel. `202` with `requested` (false if a request is already waiting) and the updated `order`; `409` if it shipped or ended; `404` for an unknown order or wrong email, or when `CUSTOMER_CANCEL=false`; `429` after 20 misses a minute; `403` from another site. The `POST /track` view now also has `canCancel` and `cancelRequest` (`state`: `pending`, `done`, `refused` or `overtaken`, and `refusal`). |
 | `GET :4100/customers/:email/orders?limit=20` | Tracking service, operator. A customer's orders, newest first. |
@@ -556,13 +636,15 @@ mocks, real RabbitMQ, real per-service databases:
 
 ```bash
 npm run test:unit  # validation, saga state machine, bench logic; no infrastructure needed
-npm run migrate && npm run test:db  # Postgres tests: reserve/release, charge/refund, dispatch/recall, read model
+npm run migrate && npm run test:db  # Postgres tests: reserve/release, charge/refund, dispatch/recall, read model, alert monitor
 SAGA_STEP_TIMEOUT_MS=4000 npm run dev  # all six services, 4s step deadline
 npm run test:saga  # in another terminal, with the same SAGA_STEP_TIMEOUT_MS
+# add ALERT_INTERVAL_MS=1000 ALERT_WEBHOOK_URL=http://localhost:4999/hook to both
+# commands and scenario 17 also checks the webhook (the test runs the receiver)
 npm run bench      # load test + cross-database invariant checks (see above)
 ```
 
-It runs 95 checks across 14 scenarios: (1) happy path reaches `completed`; (2) payment
+It runs 159 checks across 17 scenarios (with `OPERATOR_TOKEN` and the webhook set, as CI runs it): (1) happy path reaches `completed`; (2) payment
 failure releases reserved stock; (3) shipping failure refunds payment **and** releases
 stock; (4) a duplicated event decrements stock exactly once; (5) a hung payment
 service times out and compensates; (6) a payment arriving after the timeout is
@@ -581,7 +663,9 @@ reproduces it exactly; (15) operator access with a token; (16) a customer cancel
 their own paid order from the tracking page and gets the refund and stock back, a
 second click sends nothing new, a shipped order is refused with a reason, a request
 that loses the race with the shipment is refused by the order service and the
-refusal reaches the page, and a request with the wrong email never cancels. There's also a narrated walkthrough:
+refusal reaches the page, and a request with the wrong email never cancels; (17) a
+dead letter fires a critical alert, `/metrics` shows it, the signed webhook receives
+"firing", and discarding the message resolves it and sends "resolved". There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey

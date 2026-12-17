@@ -35,4 +35,13 @@ before disclosing it publicly.
   is enough to cancel that order before it ships, the same proof as for tracking it.
   The order service re-checks the email against its own record before cancelling.
   Turn it off with `CUSTOMER_CANCEL=false` if that is too weak for your shop.
+- `ALERT_WEBHOOK_URL` is a secret (a Slack or Mattermost incoming webhook URL lets
+  anyone post to that channel). It is read from the environment only, never returned
+  by the API (`GET /alerts` shows its host), never logged in full, and delivery errors
+  say "HTTP 500" or "could not connect" without the URL. Redirects are not followed.
+  Set `ALERT_WEBHOOK_SECRET` so your receiver can check the `X-Alert-Signature` header
+  (HMAC-SHA256 over "<timestamp>.<body>"; reject timestamps older than 5 minutes).
+- `GET /metrics` and `GET /alerts` are operator endpoints. A Prometheus scrape job needs
+  the token when `OPERATOR_TOKEN` is set (`authorization: { credentials_file: ... }`).
+  Alert summaries contain queue names and counts, never customer emails.
 - One shared operator token, no per-user accounts: anyone with the token is a full operator.
