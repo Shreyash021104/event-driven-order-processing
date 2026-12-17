@@ -31,4 +31,8 @@ before disclosing it publicly.
 - The `faults` field on `POST /orders` deliberately makes a service fail or hang. With
   `OPERATOR_TOKEN` set only operators may use it, and `DASHBOARD_ENABLED=false` refuses
   it; remove it before using this code for anything real.
+- `POST :4100/track/cancel` is public by design: knowing an order id and its email
+  is enough to cancel that order before it ships, the same proof as for tracking it.
+  The order service re-checks the email against its own record before cancelling.
+  Turn it off with `CUSTOMER_CANCEL=false` if that is too weak for your shop.
 - One shared operator token, no per-user accounts: anyone with the token is a full operator.

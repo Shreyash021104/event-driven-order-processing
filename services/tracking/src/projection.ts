@@ -20,7 +20,8 @@
 // the new shape too.
 
 /** Bump when the fold or the view's columns change: the service rebuilds on start. */
-export const PROJECTION_VERSION = 1;
+// v2: cancelRequest (customer self-service cancel).
+export const PROJECTION_VERSION = 2;
 
 export interface JournalEvent {
   /** Journal sequence (arrival order). Only used as a tie-breaker. */
@@ -41,6 +42,23 @@ export type TrackingStatus =
   | "cancelled";
 
 export const TERMINAL_STATUSES: TrackingStatus[] = ["completed", "failed", "cancelled"];
+
+/**
+ * The customer's latest cancel request and what became of it:
+ *  - pending: sent to the order service, no answer yet
+ *  - done:    the order was cancelled
+ *  - refused: the order service said no (usually: it had already shipped)
+ *  - overtaken: the order ended another way first (completed or failed)
+ *    without an explicit refusal reaching us yet
+ */
+export interface CancelRequest {
+  requestId: string;
+  at: string;
+  reason: string;
+  state: "pending" | "done" | "refused" | "overtaken";
+  /** Why it was refused, in the order service's words. */
+  refusal: string | null;
+}
 
 export interface ItemLine {
   sku: string;
@@ -65,6 +83,8 @@ export interface OrderView {
   trackingNumber: string | null;
   /** The saga asked shipping to recall or not ship. */
   shipmentCancelRequested: boolean;
+  /** The customer's latest self-service cancel request, if any. */
+  cancelRequest: CancelRequest | null;
   /** One customer-readable line per event, in time order. */
   history: Array<{ at: string; event: string; text: string }>;
   placedAt: string | null;
@@ -120,6 +140,10 @@ export function describe(e: Pick<JournalEvent, "name" | "payload">): string {
       return "Reserved items released";
     case "shipping.cancel":
       return "Shipment stopped or recalled";
+    case "order.cancel_requested":
+      return "You asked to cancel this order";
+    case "order.cancel_rejected":
+      return `Cancellation refused (${str(p.reason) ?? "no reason given"})`;
     default:
       return e.name;
   }
@@ -154,6 +178,7 @@ export function foldOrder(orderId: string, journal: JournalEvent[]): OrderView |
     refundRequested: false,
     trackingNumber: null,
     shipmentCancelRequested: false,
+    cancelRequest: null,
     history: [],
     placedAt: null,
     lastEventAt: events[events.length - 1].occurredAt.toISOString(),
@@ -161,6 +186,10 @@ export function foldOrder(orderId: string, journal: JournalEvent[]): OrderView |
   };
 
   let rank = -1;
+  // Latest request by time; refusals are matched to a request by its id, so
+  // the result does not depend on the order events arrived in.
+  let request: { id: string; at: string; reason: string } | null = null;
+  const refusals = new Map<string, string>();
   let terminal: { status: TrackingStatus; reason: string | null; failedStep: string | null } | null = null;
 
   for (const e of events) {
@@ -198,6 +227,15 @@ export function foldOrder(orderId: string, journal: JournalEvent[]): OrderView |
       case "shipping.cancel":
         view.shipmentCancelRequested = true;
         break;
+      case "order.cancel_requested":
+        // Events are sorted by time, so the last one seen is the latest.
+        request = { id: e.id, at: e.occurredAt.toISOString(), reason: str(p.reason) ?? "customer request" };
+        break;
+      case "order.cancel_rejected": {
+        const rid = str(p.requestId);
+        if (rid) refusals.set(rid, str(p.reason) ?? "refused");
+        break;
+      }
     }
 
     // The saga emits exactly one terminal event per order. Keep the first by
@@ -219,6 +257,16 @@ export function foldOrder(orderId: string, journal: JournalEvent[]): OrderView |
   } else if (rank >= 0) {
     view.status = (["placed", "stock_reserved", "paid", "shipped"] as TrackingStatus[])[rank];
   }
+  if (request) {
+    const refusal = refusals.get(request.id) ?? null;
+    view.cancelRequest = {
+      requestId: request.id,
+      at: request.at,
+      reason: request.reason,
+      refusal,
+      state: refusal !== null ? "refused" : view.status === "cancelled" ? "done" : terminal ? "overtaken" : "pending",
+    };
+  }
   return view;
 }
 
@@ -228,6 +276,17 @@ export function moneySummary(v: Pick<OrderView, "status" | "chargedCents" | "ref
   if (v.chargedCents > 0) return `${formatCents(v.chargedCents)} charged`;
   if (v.status === "failed" || v.status === "cancelled") return "You were not charged";
   return "Not charged yet";
+}
+
+/**
+ * May the customer ask to cancel this order now? Only while it is still in
+ * progress and has not shipped (the shipping step completes the order in this
+ * system, so "not final" already means "not shipped"), and not while an
+ * earlier request is still waiting for an answer.
+ */
+export function canRequestCancel(v: Pick<OrderView, "status" | "cancelRequest">): boolean {
+  if (TERMINAL_STATUSES.includes(v.status) || v.status === "shipped") return false;
+  return v.cancelRequest?.state !== "pending";
 }
 
 /** Normalize an email for comparison (the order service stores what the customer typed). */

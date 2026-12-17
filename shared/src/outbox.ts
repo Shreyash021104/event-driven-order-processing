@@ -32,14 +32,16 @@ CREATE INDEX IF NOT EXISTS idx_outbox_unsent ON outbox (id) WHERE sent_at IS NUL
 `;
 
 // Enqueue an event for publication as part of the caller's transaction.
+// Returns the envelope (with its id) so the caller can also record it locally.
 export async function enqueue<K extends EventName>(
-  client: pg.PoolClient,
+  client: Pick<pg.PoolClient, "query">,
   name: K,
   orderId: string,
   payload: EventPayloads[K]
-): Promise<void> {
+): Promise<Event<K>> {
   const event = makeEvent(name, orderId, payload);
   await client.query("INSERT INTO outbox (event) VALUES ($1)", [JSON.stringify(event)]);
+  return event;
 }
 
 // Poll the outbox and publish unsent events. Run one of these per service.

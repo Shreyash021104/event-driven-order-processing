@@ -10,7 +10,9 @@ of failing, a per-step deadline fails the order and compensates it, and a custom
 **cancel** an order at any point before it completes. Customers can **track** their
 order on a page served by a sixth service that builds its own copy of every order
 from the events alone (a CQRS read model), so it keeps answering even when the
-order, payment or shipping service is down.
+order, payment or shipping service is down. On that same page customers can **cancel
+their own order** until it ships: the request travels to the order service as an event,
+which checks it and runs the same refund and stock release as any other cancel.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Orders flowing through the saga: one completes, one fails at payment and releases stock, one fails at shipping and refunds payment plus releases stock" width="100%" />
@@ -220,7 +222,7 @@ items and a plain-English history. It updates every 2 seconds until the order is
 
 How it works:
 
-1. The service binds its own queue to all 13 event types, including the saga's
+1. The service binds its own queue to all 15 event types, including the saga's
    compensation commands (`payment.refund`, `shipping.cancel`), and writes each event
    to a `tracking_journal` table keyed by event id, so a duplicate delivery is a no-op.
 2. In the same transaction it folds that order's whole journal into one `order_view`
@@ -459,6 +461,55 @@ The integration test drives all of this against the real system: a hung payment
 service, a late payment after the timeout, a cancel after payment, and a cancel that
 overtakes `order.created` (the late reservation is refused, stock untouched).
 
+## "I ordered the wrong thing": customers cancel their own order
+
+Shopify's own docs describe its self-serve cancellation as a *request* for items
+"that haven't shipped yet", which the merchant then resolves
+([Shopify Help](https://help.shopify.com/en/manual/orders/self-serve-returns)). Merchants
+on its forum asked for years how a buyer could cancel from their order page, and one
+asked the right question: "any lag in the process could lead to deliveries being
+shipped which should have been canceled?"
+([thread](https://community.shopify.com/t/how-can-customers-cancel-orders-on-an-ecommerce-platform/1482)).
+Here the request is decided by the system in about a second, and that lag case is
+handled and tested.
+
+On the tracking page (http://localhost:4100/), an order that has not shipped shows
+**Cancel this order**. The customer confirms, optionally gives a reason, and the page
+shows "Cancellation requested", then "Cancelled at your request" with the refund, or
+the reason it was refused.
+
+<p align="center">
+  <img src="docs/self-cancel.png" alt="Tracking page after a customer cancel: badge Cancelled, notice 'Cancelled at your request. Anything charged is refunded.', '$39.98 charged, refund issued', Not shipped, and a history with 'You asked to cancel this order', shipment stopped, refund requested, items released, 'Order cancelled (customer: ordered the wrong colour)'" width="60%" />
+  <br>
+  <em>Real screenshot, taken by driving the page in Chromium: a paid order cancelled by the customer.</em>
+</p>
+
+How it works, and why it is a message and not an HTTP call:
+
+1. `POST :4100/track/cancel` with `{orderId, email, reason?}`. The tracking service
+   checks the pair against its read model (wrong pair: the same `404` as tracking),
+   refuses an order that already shipped or ended (`409`, with the reason), and
+   otherwise, in **one transaction**, writes `order.cancel_requested` to its own
+   outbox and the same event to its journal. The page shows "requested" at once, and
+   when the relay's copy comes back over the bus it is skipped as a duplicate.
+2. The tracking service does not own orders, so it cannot cancel one. The order
+   service consumes the request under the order's row lock and decides with its own
+   data: the email must match the order (`handleCustomerCancel` in
+   `services/order/src/saga.ts`), and the order must still be in progress. Then it
+   cancels exactly like an operator cancel: every compensation, then `order.cancelled`.
+3. If the order shipped between the customer's click and the request arriving (the
+   read model trails by a few hundred milliseconds), the order service publishes
+   `order.cancel_rejected` with the reason, and the page says "We could not cancel this
+   order: the order has already shipped". The customer is never left waiting.
+4. If the order service is down, the request waits in RabbitMQ and is decided when it
+   comes back. A synchronous call would have to fail the customer's click instead.
+
+Guard rails: an advisory lock per order makes ten simultaneous clicks one request (a
+Postgres test checks this); 20 wrong id/email pairs per IP per minute and the endpoint
+answers `429`; cross-site requests are refused (`403`); the reason is capped at 200
+characters. Shops that only cancel through support set `CUSTOMER_CANCEL=false`: the
+button disappears and the endpoint answers `404`.
+
 ## API
 
 | Method and path | What it does |
@@ -475,6 +526,7 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | `POST /dead-letters/:queue/replay` | Body `{"messageIds": [...]}` or `{"all": true}` (up to 500). Sends them back to that service with a fresh retry budget; returns `replayed` and `notFound`. |
 | `POST /dead-letters/:queue/discard` | Body `{"messageIds": [...]}`. Drops them for good. |
 | `POST :4100/track` | Tracking service. Body `{"orderId", "email"}`. The customer view: `status`, `money`, `chargedCents`, `refundRequested`, `trackingNumber`, `items`, `history`, `final`, `asOf`. `404` for an unknown order or a wrong email (same body). The page is `GET :4100/track/`. |
+| `POST :4100/track/cancel` | Tracking service, public. Body `{"orderId", "email", "reason"?}` (reason up to 200 characters). Asks the order service to cancel. `202` with `requested` (false if a request is already waiting) and the updated `order`; `409` if it shipped or ended; `404` for an unknown order or wrong email, or when `CUSTOMER_CANCEL=false`; `429` after 20 misses a minute; `403` from another site. The `POST /track` view now also has `canCancel` and `cancelRequest` (`state`: `pending`, `done`, `refused` or `overtaken`, and `refusal`). |
 | `GET :4100/customers/:email/orders?limit=20` | Tracking service, operator. A customer's orders, newest first. |
 | `GET :4100/projection` | Tracking service, operator. Read model version, order and event counts, lag p50/p95/max over 5 minutes, last rebuild. |
 | `POST :4100/projection/rebuild` | Tracking service, operator. Rebuild the read model from its journal without downtime; `409` if one is running. |
@@ -482,7 +534,7 @@ overtakes `order.created` (the late reservation is refused, stock untouched).
 | `POST /auth/login` | Body `{"token": "..."}`. Sets the operator session cookie; `401` for a wrong token, `429` after 10 failures a minute, `403` from another site. Only with `OPERATOR_TOKEN`. |
 | `POST /auth/logout`, `GET /auth/session` | Clear the cookie; report `{mode, authenticated}` (`mode` is `open`, `token` or `off`). |
 
-Every row except `POST /orders`, `POST :4100/track` and `/health` is an operator
+Every row except `POST /orders`, `POST :4100/track`, `POST :4100/track/cancel` and `/health` is an operator
 endpoint: with `OPERATOR_TOKEN` set it needs `Authorization: Bearer <token>` or the
 session cookie, and with `DASHBOARD_ENABLED=false` it answers `404`.
 
@@ -525,7 +577,11 @@ parks its message only in its own dead-letter queue, replay processes it exactly
 once, a replay after the saga gave up is refused, unparseable messages are parked at
 once and can be discarded; (14) the tracking read model shows the right status,
 charge, refund and tracking number, needs the matching email, and a rebuild
-reproduces it exactly. There's also a narrated walkthrough:
+reproduces it exactly; (15) operator access with a token; (16) a customer cancels
+their own paid order from the tracking page and gets the refund and stock back, a
+second click sends nothing new, a shipped order is refused with a reason, a request
+that loses the race with the shipment is refused by the order service and the
+refusal reaches the page, and a request with the wrong email never cancels. There's also a narrated walkthrough:
 
 ```bash
 npm run demo       # places one order of each outcome and prints its saga journey

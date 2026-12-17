@@ -95,6 +95,52 @@ export async function abortSaga(
 }
 
 /**
+ * A customer asked to cancel from the tracking page (the tracking service
+ * sent `order.cancel_requested`). This service owns the order, so it makes
+ * the decision, inside the caller's transaction and row lock:
+ *
+ *  - the email must match the one the order was placed with (the tracking
+ *    service already checked its copy; this is the authoritative check)
+ *  - the order must still be in progress; once it shipped (completed) or
+ *    ended another way, the request is refused with the reason
+ *  - otherwise it is cancelled exactly like an operator cancel: status
+ *    cancelled, every compensation sent, order.cancelled published
+ *
+ * A refusal is published as `order.cancel_rejected` so the customer's page
+ * can say why, instead of waiting forever.
+ */
+export async function handleCustomerCancel(
+  client: pg.PoolClient,
+  event: Event,
+  current: string | null
+): Promise<"cancelled" | "rejected"> {
+  const { orderId } = event;
+  const p = (event.payload ?? {}) as { customerEmail?: unknown; reason?: unknown };
+  const reason = typeof p.reason === "string" && p.reason.trim() ? p.reason.trim().slice(0, 200) : "customer request";
+  const reject = async (why: string, status: string) => {
+    if (current !== null) {
+      await logTransition(client, orderId, "order.cancel_rejected", `customer cancel request refused: ${why}`);
+    }
+    await enqueue(client, "order.cancel_rejected", orderId, { requestId: event.id, reason: why, status });
+    return "rejected" as const;
+  };
+
+  if (current === null) return reject("order not found", "unknown");
+  const { rows } = await client.query<{ customer_email: string }>("SELECT customer_email FROM orders WHERE id = $1", [orderId]);
+  const norm = (s: unknown) => (typeof s === "string" ? s.trim().toLowerCase() : "");
+  if (!norm(p.customerEmail) || norm(p.customerEmail) !== norm(rows[0]?.customer_email)) {
+    // Do not say whose order it is; just refuse.
+    return reject("the email does not match this order", current);
+  }
+  if (isTerminal(current)) {
+    return reject(current === "completed" ? "the order has already shipped" : `the order is already ${current}`, current);
+  }
+  await logTransition(client, orderId, "order.cancel_requested", `customer asked to cancel from the tracking page (${reason})`);
+  await abortSaga(client, orderId, current, { kind: "cancel", reason: `customer: ${reason}` });
+  return "cancelled";
+}
+
+/**
  * The saga orchestrator. It doesn't drive the forward path (services chain
  * off each other's events — inventory reacts to order.created, payment to
  * stock.reserved, shipping to payment.completed). Its job is to (a) track
@@ -116,6 +162,10 @@ export function makeSagaHandler(pool: pg.Pool) {
         // Row lock serialises this handler with the deadline watchdog and the
         // cancel endpoint, so "check status, then change it" can't race.
         const current = await lockOrder(client, orderId);
+        if (event.name === "order.cancel_requested") {
+          await handleCustomerCancel(client, event, current);
+          return;
+        }
         if (current === null) return; // not an order this service placed
 
         const late = async (what: string) =>

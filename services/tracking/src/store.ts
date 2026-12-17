@@ -1,11 +1,12 @@
 import pg from "pg";
-import type { Event } from "@shared/core";
-import { PROJECTION_VERSION, foldOrder, normalizeEmail, type JournalEvent, type OrderView } from "./projection.js";
+import { OUTBOX_DDL, enqueue, type Event } from "@shared/core";
+import { PROJECTION_VERSION, canRequestCancel, foldOrder, normalizeEmail, type JournalEvent, type OrderView } from "./projection.js";
 
 // Storage for the tracking read model:
 //   tracking_journal  every event received, once (primary key = event id)
 //   order_view        one folded row per order, what the API serves
 //   projection_state  which fold version built order_view, and when
+//   outbox            commands this service sends (customer cancel requests)
 //
 // Rebuilds are blue/green: a fresh table is built from the journal while the
 // live one keeps answering, then swapped in by rename inside one short
@@ -52,7 +53,8 @@ CREATE TABLE IF NOT EXISTS projection_state (
   rebuild_ms INTEGER,
   rebuild_orders INTEGER,
   rebuild_events INTEGER
-);`;
+);
+${OUTBOX_DDL}`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Lock id for "one rebuild at a time" (pg advisory locks take a bigint). */
@@ -303,6 +305,76 @@ export async function initStore(pool: pg.Pool): Promise<{ rebuilt: RebuildResult
   const { rows } = await pool.query<{ version: number }>("SELECT version FROM projection_state WHERE name = 'order_view'");
   if (rows[0]?.version === PROJECTION_VERSION) return { rebuilt: null };
   return { rebuilt: await rebuild(pool) };
+}
+
+export type CancelRequestResult =
+  | { kind: "not_found" }
+  | { kind: "not_cancellable"; view: OrderView }
+  | { kind: "already_pending"; view: OrderView }
+  | { kind: "requested"; view: OrderView };
+
+/**
+ * A customer asks to cancel their order. This service does not own the
+ * order, so it cannot cancel it; it sends `order.cancel_requested` to the
+ * order service, which decides.
+ *
+ * In ONE transaction: check the order belongs to this email and can still be
+ * cancelled, put the command in this service's outbox, and record the same
+ * event in the journal so the page shows "cancellation requested" at once.
+ * When the relay publishes it and the bus delivers it back here, the journal
+ * already has that event id, so it is skipped as a duplicate.
+ *
+ * The per-order advisory lock (the same one applyEvent takes) makes two
+ * clicks at once produce one request, not two.
+ */
+export async function requestCancel(
+  pool: pg.Pool,
+  orderId: string,
+  email: string,
+  reason: string
+): Promise<CancelRequestResult> {
+  if (!UUID.test(orderId)) return { kind: "not_found" };
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [orderId]);
+    const { rows } = await client.query<{ view: OrderView; customer_email: string }>(
+      "SELECT view, customer_email FROM order_view WHERE order_id = $1 AND customer_email_norm = $2",
+      [orderId, normalizeEmail(email)]
+    );
+    const found = rows[0];
+    if (!found) {
+      await client.query("ROLLBACK");
+      return { kind: "not_found" };
+    }
+    if (!canRequestCancel(found.view)) {
+      await client.query("ROLLBACK");
+      return found.view.cancelRequest?.state === "pending"
+        ? { kind: "already_pending", view: found.view }
+        : { kind: "not_cancellable", view: found.view };
+    }
+    // Send the email exactly as the order was placed with, so the order
+    // service compares like with like.
+    const event = await enqueue(client, "order.cancel_requested", orderId, {
+      customerEmail: found.customer_email,
+      reason,
+    });
+    await client.query(
+      `INSERT INTO tracking_journal (event_id, order_id, name, occurred_at, payload)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (event_id) DO NOTHING`,
+      [event.id, orderId, event.name, event.occurredAt, JSON.stringify(event.payload)]
+    );
+    const view = foldOrder(orderId, await journalFor(client, orderId));
+    if (!view) throw new Error("order vanished from the journal");
+    await upsertView(client, "order_view", view);
+    await client.query("COMMIT");
+    return { kind: "requested", view };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** The view for one order, only if the email matches (same answer for "no such order" and "wrong email"). */
