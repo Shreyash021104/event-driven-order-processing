@@ -52,6 +52,12 @@ jobs:
       # go through the auth gate and scenario 15 checks the refusals. A throwaway
       # value for CI only, not a secret.
       OPERATOR_TOKEN: ci-operator-token-not-a-secret-0001
+      # Alerts checked every second, posted to a receiver that the integration
+      # test runs on port 4999 (scenario 17), signed with a throwaway secret.
+      ALERT_INTERVAL_MS: "1000"
+      ALERT_WEBHOOK_URL: http://localhost:4999/alerts-hook
+      ALERT_WEBHOOK_SECRET: ci-alert-webhook-secret-not-a-secret
+      ALERT_WEBHOOK_RETRY_MAX_MS: "2000"
 
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +77,7 @@ jobs:
       - name: Create per-service databases
         run: npm run migrate
 
-      - name: Postgres tests (reserve vs release, charge vs refund, dispatch vs recall, read model rebuild)
+      - name: Postgres tests (reserve vs release, charge vs refund, dispatch vs recall, read model rebuild, alert monitor)
         run: npm run test:db
 
       - name: Start all six services
@@ -91,7 +97,7 @@ jobs:
             sleep 2
           done
 
-      - name: Run the saga, deadline, cancel, idempotency and operator access integration test
+      - name: Run the saga, deadline, cancel, idempotency, operator access and alerting integration test
         run: npm run test:saga
 
       - name: Load test with cross-database and read model invariant checks (fails on any broken invariant)
