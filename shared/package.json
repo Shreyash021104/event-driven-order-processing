@@ -14,10 +14,10 @@
     "@opentelemetry/sdk-trace": "^3.1.2",
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "amqplib": "^0.10.5",
-    "pg": "^8.13.1"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/amqplib": "^0.10.6",
-    "@types/pg": "^8.11.10"
+    "@types/pg": "^8.23.1"
   }
 }
