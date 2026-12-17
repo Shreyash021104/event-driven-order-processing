@@ -7,6 +7,14 @@ All notable changes to this project. The format follows
 ## [Unreleased]
 
 ### Added
+- Customer self-service cancel. The tracking page shows "Cancel this order" until the
+  order ships; `POST :4100/track/cancel` (order id + email, optional reason). The
+  tracking service sends a new `order.cancel_requested` event through its own outbox;
+  the order service checks the email and cancels with the usual compensations, or
+  answers with a new `order.cancel_rejected` event that the page shows. The read model
+  (now `PROJECTION_VERSION` 2, rebuilt automatically on start) adds `cancelRequest`
+  and `canCancel`. `CUSTOMER_CANCEL=false` turns it off. Integration scenario 16
+  (20 checks), 8 unit tests and 5 Postgres tests.
 - Operator sign-in. Set `OPERATOR_TOKEN` and every operator endpoint on the order and
   tracking services needs `Authorization: Bearer <token>` or a browser session from
   the new `/login/` page (HttpOnly, SameSite=Strict, HMAC-signed, 12 hours). Constant
@@ -24,6 +32,9 @@ All notable changes to this project. The format follows
   and `faults` open to anyone. These now answer `404` (and `faults` `403`) in that mode.
   If you relied on `GET /orders/:id` with the dashboard off, use the tracking service's
   `POST /track` or set `OPERATOR_TOKEN` instead.
+
+### Changed
+- `enqueue()` in `shared/src/outbox.ts` now returns the event it queued.
 
 ## [1.1.0] - 2026-12-15
 

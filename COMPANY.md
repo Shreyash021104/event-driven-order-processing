@@ -26,18 +26,18 @@ Run by Claude acting as the leadership team for Shreyash Patange. Updated after 
 
 Open source (MIT), free. Value to Shreyash: portfolio and interview credibility, and a base for paid consulting or courses on event-driven design if traction appears. Running cost for a user: $0 (local Postgres, RabbitMQ, Jaeger; no paid APIs). Measured (2026-12-15, one 2-vCPU, 7 GB machine, everything local): with five services `npm run bench` finished 80 to 110 orders per second at client concurrency 20 with end-to-end p50 about 1.1 to 1.4 s; the full integration suite runs in about 33 s with a 4 s step timeout. Capacity ceiling by construction: each service's outbox relay publishes at most 200 events per second (50 rows every 250 ms). With the sixth service (tracking read model) on the same two CPUs: 63 to 71 orders per second (79 to 81 with it stopped, same session), read model lag p50 184 ms / p95 244 ms at about 3 orders/s and p95 1.6 s during a bench, full rebuild of 1,113 orders in 629 ms.
 
-## Status (updated 2026-12-16 14:10 IST)
+## Status (updated 2026-12-17 06:10 IST)
 
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | Operator sign-in shipped: the stack can now be exposed without leaking emails or allowing anonymous cancels | 0 users; no hosted demo yet |
-| CPO | Customers place and track orders; operators sign in at `/login/` | Customers still cannot cancel their own order |
-| CTO | 84 unit + 24 Postgres + 123 integration checks + 10 bench invariants, all run in CI with a token set | Outbox relay polling is the latency floor; fix waits on PR #2 |
-| CISO | Token, HMAC session cookie, CSRF check, 429 on guessing; `DASHBOARD_ENABLED=false` leak closed | One shared token, no per-user accounts or audit trail |
-| COO | CI exercises the secured mode end to end; compose passes `OPERATOR_TOKEN` | Quick start unverified (Docker Hub refused from the build sandbox); v1.1.0 release needs Shreyash |
-| CMO | Fifth real screenshot (sign-in page); a hosted demo is now safe to set up | No homepage or hosted demo link for LAUNCH.md |
-| CFO | Anonymous fault injection refused when secured, so a public demo cannot be made to hang for free | Hosting cost not yet measured |
-| GC | MIT; no new dependencies; customer emails no longer reachable anonymously in token or off mode | Name is generic; no trademark clearance |
+| CEO | Customers can now act, not just read: self-service cancel from the tracking page | 0 users; no hosted demo yet |
+| CPO | Place, track and cancel (until shipped) without an operator | Orders placed before tracking started are missing from the page |
+| CTO | 92 unit + 29 Postgres + 143 integration checks + 10 bench invariants, all in CI with a token set | Outbox relay polling is the latency floor; fix waits on PR #2 |
+| CISO | Public cancel is id + email, re-checked by the order service; 429 on misses, 403 cross-site, off switch | One shared operator token, no per-user accounts or audit trail |
+| COO | CI exercises cancel end to end; compose passes `CUSTOMER_CANCEL` | Quick start unverified (Docker Hub refused from the build sandbox); v1.1.0 release needs Shreyash |
+| CMO | Sixth real screenshot (customer cancel); README answers the question Shopify merchants asked | No homepage or hosted demo link for LAUNCH.md |
+| CFO | No new service and no work for orders nobody cancels; bench invariants unchanged | Hosting cost not yet measured |
+| GC | MIT; no new dependencies; SECURITY.md states the id + email ownership proof | Name is generic; no trademark clearance |
 
 ## Roadmap (prioritized)
 
@@ -58,7 +58,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 15. [ ] Dead-letter alerting: a `/stats` field and a webhook when a DLQ grows past a threshold [CTO/COO]
 16. [ ] Outbox relay wake-up (`NOTIFY` on insert) and larger batches, measured with `npm run bench` (after Shreyash decides PR #2) [CTO/CFO]
 17. [ ] Read model backfill from the services' outbox tables (orders placed before tracking started are missing) and batched event apply [CTO/CFO]
-18. [ ] Customer self-service cancel from the tracking page (order id + email), built on the operator gate [CPO] (next)
+18. [x] Customer self-service cancel from the tracking page: `order.cancel_requested` through the tracking service's outbox, decided by the order service, refusals shown on the page [CPO/CTO] (2026-12-17)
 19. [ ] Hosted public demo with `OPERATOR_TOKEN` set, linked as the repo homepage and from LAUNCH.md [CMO/COO, needs Shreyash for hosting]
 20. [ ] Customer notifications with real content: tracking number and refund amount in the notification service's messages, from the read model [CPO]
 
@@ -66,7 +66,7 @@ Open source (MIT), free. Value to Shreyash: portfolio and interview credibility,
 
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
-- [ ] CI green on every PR [CTO/COO] (green on ours, now including race tests and the bench; Dependabot PRs untested by us)
+- [ ] CI green on every PR [CTO/COO] (green on ours, now including race tests, the bench and customer cancel; Dependabot PRs untested by us)
 - [ ] One-command quick start that works on a clean machine, free no-key path [CPO/COO] (`docker compose up --build` exists, not verified: Docker Hub unreachable from the build sandbox)
 - [x] README as landing page with real demo and comparison vs alternatives [CPO/CMO] (2026-12-10: real dashboard screenshot, comparison table with sources)
 - [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets in repo, known vulnerabilities fixed [CISO] (2026-12-14: `npm audit --omit=dev` 0 vulnerabilities; 2026-12-16: operator sign-in, SECURITY.md scope notes updated)
@@ -87,10 +87,14 @@ Launch ready: **no**.
 - Merge or close PR #2 (outbox relay lock fix). It fixes a real duplicate-publish bug, and the bench shows the relay is the biggest share of step latency; the follow-up wake-up fix touches the same function.
 - Enable private vulnerability reporting (Settings, Security) so SECURITY.md's instructions work.
 - Homepage URL for the repo (none set). If you host a demo, set `OPERATOR_TOKEN` there as a secret (for example `openssl rand -hex 32`), never in the repo.
-- Review the six open Dependabot PRs (#4, #5, #6, #8, #9, #10); #4 (Node 26 image) and #9 (TypeScript 7) are majors.
+- Review the eight open Dependabot PRs (#4, #5, #6, #8, #9, #10, #17, #18); #4 (Node 26 image), #9 (TypeScript 7) and #18 (@types/node 26) are majors.
 - Before posting from LAUNCH.md: read r/node and r/javascript rules yourself (not verifiable from the build sandbox) and rewrite each draft in your own words.
 
 ## Sources
+
+- Shopify Help, self-serve returns and cancellations (a request for unshipped items that the merchant resolves): https://help.shopify.com/en/manual/orders/self-serve-returns
+- Shopify Community, customers cancelling orders (no native option in 2019, Google Forms workaround, "lag ... deliveries being shipped"): https://community.shopify.com/t/how-can-customers-cancel-orders-on-an-ecommerce-platform/1482
+- Shopify Community, self-serve cancellation EU (vendor replies, anecdotal): https://community.shopify.com/t/wheres-the-self-serve-order-cancellation-eu-only/638959
 
 - OWASP CSRF Prevention Cheat Sheet (SameSite is defense in depth; verify Origin; Sec-Fetch-Site): https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html
 - Temporal Web UI configuration (auth off by default, OIDC only): https://docs.temporal.io/references/web-ui-configuration
@@ -131,3 +135,4 @@ Launch ready: **no**.
 - 2026-12-15 06:10: Fourth meeting. Shipped `npm run bench` (CFO/CTO): load test plus nine cross-database invariant checks, run in CI, per-step latency in `/stats`, dashboard Load burst. Its first run found a compensation race (leaked stock, a shipped cancelled order); fixed in inventory, payment and shipping with 14 Postgres race tests. CPO (read model) and CISO (auth) were outweighed. Minutes: [meetings/2026-12-15-0610.md](meetings/2026-12-15-0610.md)
 - 2026-12-15 22:10: Fifth meeting. Shipped the order tracking read model (CPO, under CTO's correctness conditions): a sixth service that builds one row per order from events, a customer page, lag and blue/green rebuild, and a bench invariant that it agrees with the services. Bundled v1.1.0 (COO) and LAUNCH.md (CMO). CISO's auth and COO's quick start were deferred. Minutes: [meetings/2026-12-15-2210.md](meetings/2026-12-15-2210.md)
 - 2026-12-16 14:10: Sixth meeting. Shipped operator sign-in (CISO): one `OPERATOR_TOKEN` gates every operator endpoint on the order and tracking services, with a `/login/` page, HMAC session cookie, CSRF check and 429 on guessing. Fixed a leak found in the meeting: `DASHBOARD_ENABLED=false` left the order list (emails), cancel, feed, stats and fault injection open. CI now runs everything secured. CPO's self-service cancel is next. Minutes: [meetings/2026-12-16-1410.md](meetings/2026-12-16-1410.md)
+- 2026-12-17 06:10: Seventh meeting. Shipped customer self-service cancel (CPO, built event-driven as CTO proposed): the tracking page sends `order.cancel_requested` through its own outbox, the order service re-checks the email and cancels or answers `order.cancel_rejected`, and the page shows the outcome. CTO's DLQ alerting and CFO's backfill were outweighed. Minutes: [meetings/2026-12-17-0610.md](meetings/2026-12-17-0610.md)
