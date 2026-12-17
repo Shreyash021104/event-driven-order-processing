@@ -385,6 +385,78 @@
   }
 
 
+  // ---- alerts ----
+  // The order service checks the system every few seconds (dead letters,
+  // orders past their deadline, outbox backlog, failure rate, broker). This
+  // banner shows what is firing now and what was sent to the webhook.
+  let alertsTimer = null;
+  const RULE_TITLES = {
+    dead_letters: "Dead letters",
+    orders_past_deadline: "Orders past deadline",
+    outbox_backlog: "Outbox backlog",
+    failure_rate: "High failure rate",
+    broker_unreachable: "Broker unreachable",
+  };
+  const DELIVERY_TEXT = { delivered: "sent", pending: "sending", failed: "not delivered", off: "no webhook" };
+
+  async function loadAlerts() {
+    let a;
+    try {
+      a = await api("/alerts");
+    } catch (e) {
+      $("alerts-meta").textContent = "could not load alerts: " + e.message;
+      return;
+    }
+    const box = $("alerts");
+    box.classList.toggle("firing", a.firing.length > 0);
+    box.classList.toggle("pending", a.firing.length === 0 && a.pending.length > 0);
+    $("alerts-title").textContent = !a.enabled
+      ? "Alerts off"
+      : a.firing.length
+        ? a.firing.length + (a.firing.length === 1 ? " alert firing" : " alerts firing")
+        : "No alerts firing";
+    const webhook = a.webhook.configured
+      ? "webhook to " + a.webhook.host + (a.webhook.signed ? " (signed)" : " (unsigned)")
+      : "no webhook (set ALERT_WEBHOOK_URL to get Slack or Mattermost messages)";
+    $("alerts-meta").textContent = a.enabled ? "checked every " + Math.round(a.rules.intervalMs / 1000) + " s · " + webhook : "ALERTS_ENABLED=false";
+    const rows = a.firing
+      .map((x) => ({ x, sev: x.severity, label: x.severity }))
+      .concat(a.pending.map((x) => ({ x, sev: "pending", label: "pending" })));
+    $("alert-list").replaceChildren(
+      ...rows.map(({ x, sev, label }) =>
+        el("li", {}, [
+          el("span", { cls: "sev sev-" + sev, text: label }),
+          el("span", { cls: "what" }, [el("b", { text: (RULE_TITLES[x.rule] || x.rule) + ": " }), document.createTextNode(x.summary)]),
+          el("span", { cls: "when", text: "since " + ago(x.since), title: new Date(x.since).toLocaleString() }),
+        ])
+      )
+    );
+    $("alerts-history-title").textContent = "Recent notifications (" + a.recent.length + ")";
+    $("alert-recent").replaceChildren(
+      ...(a.recent.length
+        ? a.recent.map((n) =>
+            el("li", {}, [
+              el("span", { cls: "muted", text: clock(n.at) }),
+              el("span", { cls: "st-" + n.status, text: n.status }),
+              el("span", { text: n.key }),
+              el("span", {
+                cls: "dl-" + n.delivery,
+                text: DELIVERY_TEXT[n.delivery] + (n.delivery !== "off" && n.attempts > 1 ? " after " + n.attempts + " tries" : "") + (n.lastError && n.delivery !== "delivered" ? " (" + n.lastError + ")" : ""),
+              }),
+            ])
+          )
+        : [el("li", { cls: "muted", text: "Nothing has fired yet." })])
+    );
+  }
+
+  function startAlertPolling() {
+    if (alertsTimer) return;
+    loadAlerts();
+    alertsTimer = setInterval(() => {
+      if (!document.hidden) loadAlerts();
+    }, 5000);
+  }
+
   // ---- load burst ----
   // Places many orders from this browser (10 in flight at a time) and times
   // each saga from "POST /orders answered" to "its final state arrived on the
@@ -596,6 +668,7 @@
     await Promise.all([loadOrders().catch(() => {}), loadStats()]);
     connect(cursor);
     startDeadLetterPolling();
+    startAlertPolling();
     setInterval(() => renderOrders(), 15000); // refresh the "placed ... ago" column
   }
 

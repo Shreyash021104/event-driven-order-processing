@@ -68,6 +68,10 @@ services:
       <<: *service-env
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/orders_svc
       PORT: "4000"
+      # Alerts: set a Slack or Mattermost incoming webhook URL to get a message when
+      # something needs a human (dead letters, stuck orders, outbox backlog, broker down).
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_SECRET: ${ALERT_WEBHOOK_SECRET:-}
 
   inventory:
     <<: *service-base

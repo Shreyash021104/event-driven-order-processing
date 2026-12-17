@@ -1,4 +1,5 @@
 import { PROCESSED_EVENTS_DDL, OUTBOX_DDL } from "@shared/core";
+import { ALERTS_DDL } from "./monitor.js";
 
 export const ORDER_DDL = `
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -55,4 +56,5 @@ CREATE INDEX IF NOT EXISTS idx_orders_created ON orders (created_at DESC);
 
 ${PROCESSED_EVENTS_DDL}
 ${OUTBOX_DDL}
+${ALERTS_DDL}
 `;

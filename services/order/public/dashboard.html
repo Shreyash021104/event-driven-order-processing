@@ -20,6 +20,18 @@
     </div>
   </header>
 
+  <section class="alerts" id="alerts" aria-label="Alerts" aria-live="polite">
+    <div class="alerts-head">
+      <h2 id="alerts-title">Alerts</h2>
+      <span class="muted" id="alerts-meta"></span>
+    </div>
+    <ul class="alert-list" id="alert-list"></ul>
+    <details class="alert-history">
+      <summary id="alerts-history-title">Recent notifications</summary>
+      <ul class="alert-recent" id="alert-recent"></ul>
+    </details>
+  </section>
+
   <section class="tiles" aria-label="Saga health, last 24 hours">
     <div class="tile"><span class="k">In flight</span><span class="v" id="t-inflight">-</span></div>
     <div class="tile"><span class="k">Completed</span><span class="v ok" id="t-completed">-</span></div>
@@ -104,7 +116,7 @@
   </main>
 
   <footer class="foot">
-    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> (with per-step latency) · <code>GET /dead-letters</code> · <code>POST /dead-letters/:queue/replay</code> · operator endpoints take <code>Authorization: Bearer $OPERATOR_TOKEN</code> when it is set
+    API: <code>GET /orders</code> · <code>GET /orders/:id</code> · <code>POST /orders/:id/cancel</code> · <code>GET /events/stream</code> · <code>GET /stats</code> (with per-step latency) · <code>GET /dead-letters</code> · <code>GET /alerts</code> · <code>GET /metrics</code> (Prometheus) · <code>POST /dead-letters/:queue/replay</code> · operator endpoints take <code>Authorization: Bearer $OPERATOR_TOKEN</code> when it is set
   </footer>
 </body>
 </html>
